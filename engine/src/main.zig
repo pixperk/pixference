@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 
     const tensor_path = args[1];
 
-    var archive = engine.safetensors.open(io, tensor_path) catch |err| {
+    var archive = engine.safetensors.open(arena, io, tensor_path) catch |err| {
         print("opening {s} failed with error {s}\n", .{ tensor_path, @errorName(err) });
         std.process.exit(1);
     };
@@ -23,5 +23,5 @@ pub fn main(init: std.process.Init) !void {
     print("file size: {d}\n", .{archive.mmap.memory.len});
     print("header size is {d}\n", .{archive.header.len});
     print("the data buffer size : {d}\n", .{archive.mmap.memory.len - archive.data_start});
-    print("{s}", .{archive.header});
+    print("tensors: {d}\n", .{archive.tensors.count()});
 }

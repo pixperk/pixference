@@ -46,3 +46,10 @@ file size            548105171
 header length            14283
 data buffer size     548090880
 ```
+
+## 2026-12-09
+
+### 1. parsing the header into a tensor table
+
+- the first one was a problem because the allocator was inside the hash map itself, `std.StringHashMap` stores it, and when it returned the archive, the arena was copied to a different address, but the map would still point to the old address, and that was a problem. so we used the unmanaged one, `std.array_hash_map.String`. because we pass allocators to every put and deinit, there is nothing that can dangle.
+- the allocation was leaking, because if the dtype was not legit, the keys were allocated or the keys were already put in map. so we had to take care that if it was not a legit dtype, the orphaned keys in the map get freed, and the keys for which space have been allocated and they are not in map, they also get freed. so these two were handled.
