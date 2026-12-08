@@ -1,47 +1,22 @@
 # pixference progress
 
-## now
-- working on: weights (read safetensors, match python values)
-- next step: step 1, open the weights file and print its size
-- decided: mmap, not read. every tensor in the gpt-2 file is misaligned by 3
-  bytes, so the f32 slices are `[]align(1) f32`
+## 2026-12-08
 
-## log
-<!-- one entry per session: date, what got done, what i learned, open questions -->
+### 1. collected some context
 
-### 2026-12-08
-
-what i learned:
-
-- the first thing is weights. we just extract the weights and make them slice
-  readable.
-- the token id is not the embedding. you map the id through a lookup to get the
-  embedding.
-- position is just a learned value of the position.
-- for a token we add the wte and the wpe for that token and its position, in the
-  1024 length sequence that the engine can see at once.
-- a sequence can only be 1024 tokens long.
-- for a token id like 56 i get the full 768 floats for it, and if it is the third
-  token in the sentence i add the positional embedding for that position.
-- after this we write some kernels for the use of our engine, which is the part
-  where we have to optimize and stuff.
-- then comes layer 3, where first we take these tokens, or a single token, embed
-  them, and then pass them through 12 blocks of the forward pass.
-- ln is layer norm. it is normalized before attention and then normalized again
-  before the mlp, so it is pre-normalized.
-- in a block: normalize, attention, add the residual, normalize, mlp, add the
-  residual again.
-- the result which we get in the last pass, we multiply with the transpose of
-  wte. and as we only need the last row, we will not be multiplying the whole
-  thing again. we just take the last row of the result of the last pass and then
-  multiply it with our wte.
-- prefill runs on all the tokens. the user prompts something, prefill runs on all
-  those tokens and gives me the logits. we select the last row of that, sample a
-  new token, and then i start running the code again from that sampled token. it
-  samples me another new token, and i keep running it.
-- with every one of these, the attention layer calculates q, k and v, and the k
-  and v get stored in the cache. if the next step is a decode, it uses the k and
-  v values from the cache to calculate attention, and it appends the newly
-  calculated k and v for its token to that cache.
-- for every block of the forward pass we have a different cache. so for 12 blocks
-  we have 12 different caches.
+- the first thing is weights. we need to just extract the weights and make it slice readable.
+- the id is not the embedding (wte), obviously. you map that through a lookup to see the embedding.
+- position (wpe) is just a learned value of the position.
+- for the token we add the wte and wpe for that token and its position in the 1024 length sequence that the engine can see at once.
+- in gpt-2 a sequence can only be 1024 tokens long.
+- if i have say the third token, i'll get full 768 floats for it, and i'll add the positional embedding for that position.
+- then after this we write some kernels for the use of our engine, which is the part where we have to optimize and stuff.
+- and then comes the forward pass, where first we take these tokens or a single token, embed them, and then pass them through 12 blocks.
+- ln is layer norm. it is normalized before attention and then normalized before the mlp, so it is pre-normalized. ln f is the final layer norm, and it is applied before the final result is multiplied with the transpose of wte.
+- the result which we get in the last pass, we just multiply it with the transpose of wte. and as we only need the last row, we will not be multiplying it again. we will just take the last row of the result of the last pass and then multiply it with the transpose of wte.
+- and then we pass it through the generation pipeline. we pre-fill first and then decode.
+- pre-fill runs on all the tokens. like if the user prompted "i have a disease", pre-fill will run on all these tokens and it will give me the logits. we select the last row of that, and this is sampling, and it will be a new token, and i will start running the code from the sampled thing. so for example this new token is "called", so i'll run the code here, and then it will again sample me a new token, say "aids".
+- and with every of this, the attention layer, which has qkv, k and v will be calculated and stored in the cache. and the next step, for example if the next step is a decode, it will append the newly calculated k and v for its token to that cache and then use the k and v values from the cache to calculate attention.
+- so for every block of the forward pass, we will have a different cache. so for 12 blocks, we'll have 12 different caches.
+- can i just put my good redis in here? no, i will not.
+- we will do mmap and whatever it takes to make it good.
