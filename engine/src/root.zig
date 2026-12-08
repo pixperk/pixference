@@ -1,2 +1,14 @@
 //! The pixference engine. By convention this is the module's root source file:
 //! anything the CLI (or a test) should reach has to be re-exported from here.
+
+pub const safetensors = @import("safetensors.zig");
+
+// `pub const x = @import(...)` is a LAZY declaration: Zig only analyses it when
+// something uses it, so on its own it does not make that file's tests run.
+// `zig build test` would report success while ignoring them entirely.
+// This block forces the reference. Add a line here for every new module, and
+// watch the test count go up when you do.
+
+test {
+    _ = safetensors;
+}
