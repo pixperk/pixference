@@ -1,6 +1,6 @@
 # pixference progress
 
-## 2026-12-08
+## 2026-12-08, 12:07 to 02:00
 
 ### 1. collected some context
 
@@ -47,9 +47,28 @@ header length            14283
 data buffer size     548090880
 ```
 
-## 2026-12-09
-
-### 1. parsing the header into a tensor table
+### 3. parsing the header into a tensor table
 
 - the first one was a problem because the allocator was inside the hash map itself, `std.StringHashMap` stores it, and when it returned the archive, the arena was copied to a different address, but the map would still point to the old address, and that was a problem. so we used the unmanaged one, `std.array_hash_map.String`. because we pass allocators to every put and deinit, there is nothing that can dangle.
 - the allocation was leaking, because if the dtype was not legit, the keys were allocated or the keys were already put in map. so we had to take care that if it was not a legit dtype, the orphaned keys in the map get freed, and the keys for which space have been allocated and they are not in map, they also get freed. so these two were handled.
+- what surprised me today was, man, zig is actually strict about memory management. you saw when i tripped over that thing, then i had to free the keys and then hoist the key thing so that key could be freed. but i like it. i like the language.
+- i really liked walking over the entries in the file and extracting them.
+
+```
+leaks reported by std.testing.allocator:   4 -> 2 -> 3 -> 0
+
+4   errdefer freed the table but not the keys and shapes inside it
+2   key duped inside the put() argument list, before a return in a later argument
+3   dupe moved above the __metadata__ skip, and continue does not fire errdefer
+0
+```
+
+```
+tensors            160   (161 keys, one is __metadata__)
+tests               19   all mutation checked
+data_start       14291   14291 % 4 == 3, so the f32 slices are []align(1) f32
+h.0.attn.c_attn.bias    len 2304
+  zig       0.48033914          -0.5254326           -0.42926455
+  pytorch   0.4803391396999359  -0.5254325866699219  -0.42926454544067383
+```
+
