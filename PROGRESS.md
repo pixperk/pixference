@@ -13,10 +13,36 @@
 - then after this we write some kernels for the use of our engine, which is the part where we have to optimize and stuff.
 - and then comes the forward pass, where first we take these tokens or a single token, embed them, and then pass them through 12 blocks.
 - ln is layer norm. it is normalized before attention and then normalized before the mlp, so it is pre-normalized. ln f is the final layer norm, and it is applied before the final result is multiplied with the transpose of wte.
-- the result which we get in the last pass, we just multiply it with the transpose of wte. and as we only need the last row, we will not be multiplying it again. we will just take the last row of the result of the last pass and then multiply it with the transpose of wte.
+- the result which we get in the last pass, we just multiply it with the transpose of wte. and as we only need the last row, we will not be multiplying it again. we will just take the last row of the result of the last pass and then multiply it with the transpose of wte. these are the logits, and we sample this by top k, top p and temperature, or there are many other techniques.
 - and then we pass it through the generation pipeline. we pre-fill first and then decode.
-- pre-fill runs on all the tokens. like if the user prompted "i have a disease", pre-fill will run on all these tokens and it will give me the logits. we select the last row of that, and this is sampling, and it will be a new token, and i will start running the code from the sampled thing. so for example this new token is "called", so i'll run the code here, and then it will again sample me a new token, say "aids".
+- pre-fill runs on all the tokens. like if the user prompted "i have a disease", pre-fill will run on all these tokens, will give me the logits, and then i'll sample those and i'll have the new token. i will start running decode from this new token. so for example this new token is "called", so i'll run decode here, and then it will again sample me a new token, say "aids".
 - and with every of this, the attention layer, which has qkv, k and v will be calculated and stored in the cache. and the next step, for example if the next step is a decode, it will append the newly calculated k and v for its token to that cache and then use the k and v values from the cache to calculate attention.
 - so for every block of the forward pass, we will have a different cache. so for 12 blocks, we'll have 12 different caches.
 - can i just put my good redis in here? no, i will not.
 - we will do mmap and whatever it takes to make it good.
+
+### 2. reading the weights file
+
+- i preferred memory mapping because i wanted the data to load in faster.
+- the reason to prefer mmap is for two reasons. the vanilla read copies everything, every mb of the page cache into heap, but mmap just "maps" it, and that's why it is faster. mmap does not copy anything, but the kernel has to move the bytes from ssd into the physical page when a page fault occurs. the only difference is that read copies it, but mmap just points to it.
+- the other reason is that mmap doesn't load anything. it just maps at the respective pages and loads in only when it is required.
+
+```
+warm cache
+
+mmap setup only              0.045 ms
+mmap + touch every page     22.653 ms   (33,453 pages of 16 KB)
+vanilla read into heap      58.464 ms
+```
+
+- when the contents of the page is warm, then on the second run it loads much faster.
+- with memory mapping we obviously lose control of when our io happens. but we can take this control back by touching every page once, so that it does not fault when we reach it later, but it takes extra time obviously.
+- we have to make sure that the contents of our file do not change. first, we don't get any message if it changes in place. second, we get sigbus if the file is truncated. but as it's a constant file, nothing like this will happen.
+- safetensors has no magic number, which i found a bit odd because the earlier databases or the projects which i worked on always had a magic number, but okay, i'll take it.
+- the file format of safetensors is: first 8 bytes are header length, then we have the header, which is of that header length, and then we have our actual weights. and this name to offset mapping is in the header.
+
+```
+file size            548105171
+header length            14283
+data buffer size     548090880
+```
