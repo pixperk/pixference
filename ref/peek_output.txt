@@ -1,0 +1,13 @@
+weights file: /Users/tronny/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e/model.safetensors
+header length (first 8 bytes, little-endian u64): 14283
+tensors: 160
+  h.0.attn.bias                    (1, 1, 1024, 1024) torch.float32  first3=[1.0, 0.0, 0.0]
+  h.0.attn.c_attn.bias             (2304,)          torch.float32  first3=[0.4803391396999359, -0.5254325866699219, -0.42926454544067383]
+  h.0.attn.c_attn.weight           (768, 2304)      torch.float32  first3=[-0.4738484025001526, -0.2613658607006073, -0.0978037416934967]
+  h.0.attn.c_proj.bias             (768,)           torch.float32  first3=[0.1502915918827057, -0.15426146984100342, -0.1466306895017624]
+  h.0.attn.c_proj.weight           (768, 768)       torch.float32  first3=[0.3127181828022003, -0.18741346895694733, 0.0980248749256134]
+  h.0.ln_1.bias                    (768,)           torch.float32  first3=[-0.003677325090393424, 0.027196737006306648, -0.064040906727314]
+  h.0.ln_1.weight                  (768,)           torch.float32  first3=[0.2232203334569931, 0.1819586604833603, 0.1534324586391449]
+  h.0.ln_2.bias                    (768,)           torch.float32  first3=[0.04247827082872391, 0.03262673318386078, 0.004488067235797644]
+  h.0.ln_2.weight                  (768,)           torch.float32  first3=[0.13096605241298676, 0.20933687686920166, 0.20659242570400238]
+  h.0.mlp.c_fc.bias                (3072,)          torch.float32  first3=[0.039619479328393936, -0.0881253182888031, -0.1402490884065628]

@@ -1,0 +1,22 @@
+# claude mentor instructions (local only)
+CLAUDE.md
+.claude/
+
+# zig
+engine/zig-out/
+engine/.zig-cache/
+.zig-cache/
+zig-out/
+
+# python
+ref/.venv/
+__pycache__/
+*.pyc
+
+# model weights and dumps (big)
+*.safetensors
+*.bin
+*.npy
+models/
+
+.DS_Store
