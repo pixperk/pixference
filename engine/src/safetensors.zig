@@ -28,6 +28,13 @@ pub const Archive = struct {
         self.mmap.destroy(io);
         self.file.close(io);
     }
+
+    pub fn tensorF32(self: Archive, name: []const u8) ![]align(1) const f32 {
+        const info = self.tensors.get(name) orelse return error.NotFound;
+        if (info.dtype != .F32) return error.DTypeMismatch;
+        const bytes = self.mmap.memory[self.data_start + info.begin ..][0 .. info.end - info.begin];
+        return std.mem.bytesAsSlice(f32, bytes);
+    }
 };
 
 pub const DType = enum {

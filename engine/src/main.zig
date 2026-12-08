@@ -37,5 +37,9 @@ pub fn main(init: std.process.Init) !void {
             info.end,
             archive.data_start + info.begin,
         });
+        const bias = try archive.tensorF32("h.0.attn.c_attn.bias");
+        print("h.0.attn.c_attn.bias: len {d}, first3 {d} {d} {d}\n", .{
+            bias.len, bias[0], bias[1], bias[2],
+        });
     }
 }
