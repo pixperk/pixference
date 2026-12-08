@@ -1,6 +1,7 @@
-# claude mentor instructions (local only)
+# claude mentor instructions and notes (local only)
 CLAUDE.md
 .claude/
+docs/00-big-picture.md
 
 # zig
 engine/zig-out/
