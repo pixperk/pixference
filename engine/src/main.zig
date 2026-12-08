@@ -24,4 +24,18 @@ pub fn main(init: std.process.Init) !void {
     print("header size is {d}\n", .{archive.header.len});
     print("the data buffer size : {d}\n", .{archive.mmap.memory.len - archive.data_start});
     print("tensors: {d}\n", .{archive.tensors.count()});
+    for ([_][]const u8{ "wte.weight", "ln_f.bias", "h.0.attn.c_attn.weight" }) |name| {
+        const info = archive.tensors.get(name) orelse {
+            print("{s}: NOT FOUND\n", .{name});
+            continue;
+        };
+        print("{s:24} {s:4} shape {any:16} bytes [{d}, {d}) at file offset {d}\n", .{
+            name,
+            @tagName(info.dtype),
+            info.shape,
+            info.begin,
+            info.end,
+            archive.data_start + info.begin,
+        });
+    }
 }

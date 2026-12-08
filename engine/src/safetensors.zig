@@ -73,13 +73,16 @@ pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8) !Archive {
 
     const tensors = try parseTensors(arena.allocator(), header);
 
+    try validateSizes(tensors);
+    try validateContiguity(gpa, tensors, file_st.size - metadata_len);
+
     return Archive{ .file = file, .mmap = mmap, .header = header, .data_start = metadata_len, .arena = arena, .tensors = tensors };
 }
 
 fn parseTensors(gpa: std.mem.Allocator, header: []const u8) !Table {
     var table: Table = .empty;
     errdefer {
-        free_keys(table, gpa);
+        freeKeys(table, gpa);
         table.deinit(gpa);
     }
 
@@ -114,7 +117,38 @@ fn parseTensors(gpa: std.mem.Allocator, header: []const u8) !Table {
     return table;
 }
 
-fn free_keys(table: Table, gpa: std.mem.Allocator) void {
+const ValidationError = error{ SizeMismatch, OffsetsNotContiguous };
+
+fn validateSizes(table: Table) !void {
+    for (table.values()) |info| {
+        const bytes = info.end - info.begin;
+        var n: usize = 1;
+        for (info.shape) |d| n = try std.math.mul(usize, n, d);
+        const size = try std.math.mul(usize, n, info.dtype.size());
+        if (bytes != size) {
+            return ValidationError.SizeMismatch;
+        }
+    }
+}
+fn byBegin(_: void, a: TensorInfo, b: TensorInfo) bool {
+    return a.begin < b.begin;
+}
+
+fn validateContiguity(gpa: std.mem.Allocator, table: Table, data_size: usize) !void {
+    const infoList = try gpa.dupe(TensorInfo, table.values());
+    defer gpa.free(infoList);
+
+    std.mem.sort(TensorInfo, infoList, {}, byBegin);
+    var cursor: usize = 0;
+    for (infoList) |info| {
+        if (cursor != info.begin) return ValidationError.OffsetsNotContiguous;
+        cursor = info.end;
+    }
+
+    if (cursor != data_size) return ValidationError.OffsetsNotContiguous;
+}
+
+fn freeKeys(table: Table, gpa: std.mem.Allocator) void {
     var it = table.iterator();
     while (it.next()) |entry| {
         gpa.free(entry.key_ptr.*);
@@ -219,4 +253,106 @@ test "parseTensors: a bad dtype AFTER a good one must not leak" {
         \\ "bad":{"dtype":"BF16","shape":[2],"data_offsets":[8,16]}}
     ;
     try std.testing.expectError(error.UnsupportedDType, parseTensors(gpa, bad));
+}
+
+// --- validation -------------------------------------------------------------
+
+/// Parse a header and run both validations against a given data buffer size.
+/// Returns whatever the first failing stage returns.
+fn validate(gpa: std.mem.Allocator, header: []const u8, data_size: usize) !void {
+    var table = try parseTensors(gpa, header);
+    defer freeTable(gpa, &table);
+    try validateSizes(table);
+    try validateContiguity(gpa, table, data_size);
+}
+
+test "validate: the good fixture passes" {
+    // alpha [0,16)  beta [16,40)  mask [40,56)  ->  56 bytes, exactly tiled
+    try validate(std.testing.allocator, sample_header, 56);
+}
+
+test "validate: a hole between two tensors is rejected" {
+    // beta starts at 20 but alpha ended at 16, so bytes 16..20 belong to nobody
+    const header =
+        \\{"alpha":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},
+        \\ "beta":{"dtype":"F32","shape":[2,3],"data_offsets":[20,44]}}
+    ;
+    try std.testing.expectError(
+        error.OffsetsNotContiguous,
+        validate(std.testing.allocator, header, 44),
+    );
+}
+
+test "validate: two tensors claiming the same bytes is rejected" {
+    // beta starts at 12 but alpha runs to 16, so bytes 12..16 are claimed twice
+    const header =
+        \\{"alpha":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},
+        \\ "beta":{"dtype":"F32","shape":[2,3],"data_offsets":[12,36]}}
+    ;
+    try std.testing.expectError(
+        error.OffsetsNotContiguous,
+        validate(std.testing.allocator, header, 36),
+    );
+}
+
+test "validate: a first tensor not starting at 0 is rejected" {
+    const header =
+        \\{"alpha":{"dtype":"F32","shape":[4],"data_offsets":[8,24]}}
+    ;
+    try std.testing.expectError(
+        error.OffsetsNotContiguous,
+        validate(std.testing.allocator, header, 24),
+    );
+}
+
+test "validate: trailing bytes nobody claims are rejected" {
+    // the tensors tile [0,56) correctly, but the buffer is said to be 64 bytes
+    try std.testing.expectError(
+        error.OffsetsNotContiguous,
+        validate(std.testing.allocator, sample_header, 64),
+    );
+}
+
+test "validate: a tensor running past the end of the buffer is rejected" {
+    // tiles [0,56) but the buffer is only 48 bytes, so `mask` reads off the end
+    try std.testing.expectError(
+        error.OffsetsNotContiguous,
+        validate(std.testing.allocator, sample_header, 48),
+    );
+}
+
+test "validate: a byte range that disagrees with the shape is rejected" {
+    // shape [4] means 4 floats = 16 bytes, but the range is only 12
+    const header =
+        \\{"alpha":{"dtype":"F32","shape":[4],"data_offsets":[0,12]}}
+    ;
+    try std.testing.expectError(
+        error.SizeMismatch,
+        validate(std.testing.allocator, header, 12),
+    );
+}
+
+test "validate: rank 1 and rank 4 shapes are both measured correctly" {
+    // The rank-2-only version of validateSizes crashed on [768] and silently
+    // ignored dimensions on [1,1,2,2]. Both are in the good fixture, so if
+    // either is mishandled this fails rather than panics.
+    const gpa = std.testing.allocator;
+    var table = try parseTensors(gpa, sample_header);
+    defer freeTable(gpa, &table);
+
+    try std.testing.expectEqualSlices(usize, &.{4}, table.get("alpha").?.shape);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 2, 2 }, table.get("mask").?.shape);
+    try validateSizes(table);
+}
+
+test "validate: a shape whose element count overflows is an error, not a panic" {
+    // shape comes from untrusted JSON. `*` would panic in Debug; std.math.mul
+    // returns error.Overflow instead, which is why the product uses it.
+    const header =
+        \\{"huge":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,16]}}
+    ;
+    try std.testing.expectError(
+        error.Overflow,
+        validate(std.testing.allocator, header, 16),
+    );
 }
