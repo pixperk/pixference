@@ -29,7 +29,7 @@ pub const Archive = struct {
         self.file.close(io);
     }
 
-    pub fn tensorF32(self: Archive, name: []const u8) ![]align(1) const f32 {
+    pub fn tensorF32(self: *const Archive, name: []const u8) ![]align(1) const f32 {
         const info = self.tensors.get(name) orelse return error.NotFound;
         if (info.dtype != .F32) return error.DTypeMismatch;
         const bytes = self.mmap.memory[self.data_start + info.begin ..][0 .. info.end - info.begin];
@@ -47,7 +47,7 @@ pub const DType = enum {
     }
 };
 
-pub const TensorInfo = struct { dtype: DType, shape: []const usize, begin: u64, end: u64 };
+pub const TensorInfo = struct { dtype: DType, shape: []const u64, begin: u64, end: u64 };
 
 const JsonEntry = struct {
     dtype: []const u8,
@@ -114,7 +114,7 @@ fn parseTensors(gpa: std.mem.Allocator, header: []const u8) !Table {
             key_copy,
             .{
                 .dtype = std.meta.stringToEnum(DType, w.value.dtype) orelse return error.UnsupportedDType,
-                .shape = try gpa.dupe(usize, w.value.shape),
+                .shape = try gpa.dupe(u64, w.value.shape),
                 .begin = w.value.data_offsets[0],
                 .end = w.value.data_offsets[1],
             },
@@ -124,10 +124,11 @@ fn parseTensors(gpa: std.mem.Allocator, header: []const u8) !Table {
     return table;
 }
 
-const ValidationError = error{ SizeMismatch, OffsetsNotContiguous };
+const ValidationError = error{ SizeMismatch, OffsetsNotContiguous, InvalidRange };
 
 fn validateSizes(table: Table) !void {
     for (table.values()) |info| {
+        if (info.end < info.begin) return ValidationError.InvalidRange;
         const bytes = info.end - info.begin;
         var n: usize = 1;
         for (info.shape) |d| n = try std.math.mul(usize, n, d);
@@ -350,6 +351,19 @@ test "validate: rank 1 and rank 4 shapes are both measured correctly" {
     try std.testing.expectEqualSlices(usize, &.{4}, table.get("alpha").?.shape);
     try std.testing.expectEqualSlices(usize, &.{ 1, 1, 2, 2 }, table.get("mask").?.shape);
     try validateSizes(table);
+}
+
+test "validate: a reversed byte range is an error, not a panic" {
+    // end < begin. `info.end - info.begin` on unsigned ints panics in Debug and
+    // wraps to ~18 quintillion in ReleaseFast, and validateSizes runs before
+    // validateContiguity, so the contiguity walk never gets the chance to catch it.
+    const header =
+        \\{"x":{"dtype":"F32","shape":[2],"data_offsets":[16,8]}}
+    ;
+    try std.testing.expectError(
+        error.InvalidRange,
+        validate(std.testing.allocator, header, 16),
+    );
 }
 
 test "validate: a shape whose element count overflows is an error, not a panic" {
