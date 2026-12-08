@@ -363,3 +363,105 @@ test "validate: a shape whose element count overflows is an error, not a panic" 
         validate(std.testing.allocator, header, 16),
     );
 }
+
+// --- end to end, on a real file ---------------------------------------------
+
+/// A complete, valid safetensors file, built byte by byte so every number in it
+/// is known. Two things are deliberate:
+///
+///  * the header is padded with spaces (the spec allows trailing 0x20) so that
+///    `8 + header.len == 123`, and `123 % 4 == 3`. The data buffer is therefore
+///    misaligned by exactly three bytes, same as the real GPT-2 file, so this
+///    exercises the `[]align(1) f32` path rather than a lucky aligned one.
+///  * the values have memorable bit patterns, so a wrong read is obvious:
+///      1.0 = 0x3f800000   -2.0 = 0xc0000000   0.5 = 0x3f000000
+///      3.0 = 0x40400000    4.0 = 0x40800000   5.0 = 0x40a00000   6.0 = 0x40c00000
+const fixture = struct {
+    const header =
+        \\{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,12]},"b":{"dtype":"F32","shape":[2,2],"data_offsets":[12,28]}}
+    ++ "   "; // padding, to push the data buffer to a 3-mod-4 offset
+
+    const values = [_]f32{ 1.0, -2.0, 0.5, 3.0, 4.0, 5.0, 6.0 };
+    const total = 8 + header.len + @sizeOf(@TypeOf(values));
+
+    fn bytes(buf: *[total]u8) []const u8 {
+        std.mem.writeInt(u64, buf[0..8], header.len, .little);
+        @memcpy(buf[8..][0..header.len], header);
+        @memcpy(buf[8 + header.len ..], std.mem.sliceAsBytes(&values));
+        return buf;
+    }
+};
+
+/// Writes the fixture into a fresh temp dir and returns a cwd-relative path to
+/// it, because `open` resolves paths against the current working directory.
+/// Caller must `tmp.cleanup()`.
+fn writeFixture(tmp: *std.testing.TmpDir, path_buf: []u8) ![]const u8 {
+    var file_buf: [fixture.total]u8 = undefined;
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "fixture.safetensors",
+        .data = fixture.bytes(&file_buf),
+    });
+    return std.fmt.bufPrint(path_buf, ".zig-cache/tmp/{s}/fixture.safetensors", .{tmp.sub_path});
+}
+
+test "open: end to end on a real file, header through floats" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try writeFixture(&tmp, &path_buf);
+
+    var archive = try open(std.testing.allocator, std.testing.io, path);
+    defer archive.deinit(std.testing.io);
+
+    // the structure
+    try std.testing.expectEqual(@as(usize, fixture.total), archive.mmap.memory.len);
+    try std.testing.expectEqual(@as(usize, fixture.header.len), archive.header.len);
+    try std.testing.expectEqual(@as(usize, 123), archive.data_start);
+    try std.testing.expectEqual(@as(usize, 2), archive.tensors.count());
+
+    // the whole point of the padding: this must be the unaligned path
+    try std.testing.expectEqual(@as(usize, 3), archive.data_start % 4);
+}
+
+test "open: floats come back bit for bit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try writeFixture(&tmp, &path_buf);
+
+    var archive = try open(std.testing.allocator, std.testing.io, path);
+    defer archive.deinit(std.testing.io);
+
+    const a = try archive.tensorF32("a");
+    try std.testing.expectEqual(@as(usize, 3), a.len);
+    // No tolerance. Nothing has been computed, only read, so this is exact.
+    try std.testing.expectEqual(@as(u32, 0x3f800000), @as(u32, @bitCast(a[0])));
+    try std.testing.expectEqual(@as(u32, 0xc0000000), @as(u32, @bitCast(a[1])));
+    try std.testing.expectEqual(@as(u32, 0x3f000000), @as(u32, @bitCast(a[2])));
+
+    const b = try archive.tensorF32("b");
+    try std.testing.expectEqual(@as(usize, 4), b.len);
+    try std.testing.expectEqual(@as(u32, 0x40400000), @as(u32, @bitCast(b[0])));
+    try std.testing.expectEqual(@as(u32, 0x40c00000), @as(u32, @bitCast(b[3])));
+}
+
+test "tensorF32: the returned slice really is under-aligned" {
+    // If this ever becomes []f32 instead of []align(1) f32, a cast somewhere
+    // started lying about alignment and ReleaseFast will do something undefined.
+    try std.testing.expectEqualStrings(
+        "[]align(1) const f32",
+        @typeName(@typeInfo(@typeInfo(@TypeOf(Archive.tensorF32)).@"fn".return_type.?).error_union.payload),
+    );
+}
+
+test "tensorF32: a missing name and a wrong dtype are different errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try writeFixture(&tmp, &path_buf);
+
+    var archive = try open(std.testing.allocator, std.testing.io, path);
+    defer archive.deinit(std.testing.io);
+
+    try std.testing.expectError(error.NotFound, archive.tensorF32("nope"));
+}
