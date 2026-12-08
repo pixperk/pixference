@@ -53,6 +53,7 @@ data buffer size     548090880
 - the allocation was leaking, because if the dtype was not legit, the keys were allocated or the keys were already put in map. so we had to take care that if it was not a legit dtype, the orphaned keys in the map get freed, and the keys for which space have been allocated and they are not in map, they also get freed. so these two were handled.
 - what surprised me today was, man, zig is actually strict about memory management. you saw when i tripped over that thing, then i had to free the keys and then hoist the key thing so that key could be freed. but i like it. i like the language.
 - i really liked walking over the entries in the file and extracting them.
+- the data buffer starts at something which would give a remainder of 3 if divided by 4, so our floats are not sitting at the addresses which are divisible by 4. we use that `[]align(1) f32` signature to tell the language please don't assume anything, and produce the machine code accordingly.
 
 ```
 leaks reported by std.testing.allocator:   4 -> 2 -> 3 -> 0
