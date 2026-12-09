@@ -105,6 +105,13 @@ pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
     return Tensor.init(dst, x.shape[0..x.rank]);
 }
 
+pub fn addInto(src: Tensor, acc: []f32) TensorError!Tensor {
+    if (!src.isContiguous()) return TensorError.NotContiguous;
+    if (acc.len != src.numel()) return TensorError.ShapeMismatch;
+    for (acc, src.data) |*a, v| a.* += v;
+    return Tensor.init(acc, src.shape[0..src.rank]);
+}
+
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -564,4 +571,71 @@ test "gelu: guards" {
 
     const tr = try x.transpose();
     try std.testing.expectError(TensorError.NotContiguous, gelu(tr, &dst));
+}
+
+test "addInto: accumulates, and can be called again" {
+    // The residual stream is one buffer added into repeatedly. Calling twice
+    // with the same source must land on 7 10 13 16, not back on 4 6 8 10,
+    // which is what a kernel that zeroed acc first would give.
+    var acc = [_]f32{ 1, 2, 3, 4 };
+    var sbuf = [_]f32{ 3, 4, 5, 6 };
+    const src = try Tensor.init(&sbuf, &.{4});
+
+    const y = try addInto(src, &acc);
+    try std.testing.expectEqualSlices(f32, &.{ 4, 6, 8, 10 }, &acc);
+    try std.testing.expectEqual([4]u64{ 4, 1, 1, 1 }, y.shape);
+
+    _ = try addInto(src, &acc);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 10, 13, 16 }, &acc);
+
+    // and the source is untouched, because acc is the only thing written
+    try std.testing.expectEqualSlices(f32, &.{ 3, 4, 5, 6 }, &sbuf);
+}
+
+test "addInto: the returned shape comes from src, at every rank" {
+    // acc is a bare slice with no shape of its own, so the tensor handed back
+    // has to describe src. Both residuals in a block are (T, 768).
+    const shapes = [_][]const u64{ &.{8}, &.{ 2, 4 }, &.{ 2, 2, 2 }, &.{ 1, 2, 2, 2 } };
+    for (shapes) |shape| {
+        var acc = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var sbuf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const src = try Tensor.init(&sbuf, shape);
+        const y = try addInto(src, &acc);
+
+        try std.testing.expectEqual(@as(u8, @intCast(shape.len)), y.rank);
+        try std.testing.expectEqualSlices(u64, shape, y.shape[0..y.rank]);
+        try std.testing.expectEqualSlices(f32, &sbuf, &acc);
+    }
+}
+
+test "addInto: adding twice equals adding the double once" {
+    // A property that holds for any input and needs no reference values.
+    var a1 = [_]f32{ -1.5, 0.25, 7, -0.125, 3.5 };
+    var a2 = a1;
+    var sbuf = [_]f32{ 0.5, -2.25, 1.75, 6, -0.75 };
+    var dbuf: [5]f32 = undefined;
+    for (&dbuf, sbuf) |*d, v| d.* = v * 2;
+
+    const src = try Tensor.init(&sbuf, &.{5});
+    const dbl = try Tensor.init(&dbuf, &.{5});
+
+    _ = try addInto(src, &a1);
+    _ = try addInto(src, &a1);
+    _ = try addInto(dbl, &a2);
+
+    try std.testing.expectEqualSlices(f32, &a2, &a1);
+}
+
+test "addInto: guards" {
+    var acc: [6]f32 = @splat(0);
+    var sbuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const src = try Tensor.init(&sbuf, &.{ 2, 3 });
+
+    var short: [5]f32 = @splat(0);
+    try std.testing.expectError(TensorError.ShapeMismatch, addInto(src, &short));
+
+    // a transposed view: walking src.data flat would add the wrong elements
+    // to the wrong slots, silently.
+    const tr = try src.transpose();
+    try std.testing.expectError(TensorError.NotContiguous, addInto(tr, &acc));
 }
