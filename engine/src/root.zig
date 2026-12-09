@@ -2,6 +2,7 @@
 //! anything the CLI (or a test) should reach has to be re-exported from here.
 
 pub const safetensors = @import("safetensors.zig");
+pub const tensors = @import("tensors.zig");
 
 // `pub const x = @import(...)` is a LAZY declaration: Zig only analyses it when
 // something uses it, so on its own it does not make that file's tests run.
@@ -11,4 +12,5 @@ pub const safetensors = @import("safetensors.zig");
 
 test {
     _ = safetensors;
+    _ = tensors;
 }
