@@ -26,6 +26,24 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     return tensors.Tensor.init(dst, &.{ M, N });
 }
 
+pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError!Tensor {
+    if (wte.rank != 2 or wpe.rank != 2) return TensorError.NotAMatrix;
+    if (wte.shape[1] != wpe.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != ids.len * wte.shape[1]) return TensorError.ShapeMismatch;
+
+    const d = wte.shape[1];
+
+    for (ids, 0..) |id, i| {
+        const tok = try wte.row(id);
+        const pos = try wpe.row(i);
+        for (0..d) |c| {
+            dst[i * d + c] = tok.data[c] + pos.data[c];
+        }
+    }
+
+    return Tensor.init(dst, &.{ ids.len, d });
+}
+
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -105,11 +123,11 @@ test "matmul: a transposed operand works once materialised" {
     // this is the whole workflow for a weight stored the wrong way round:
     // transpose is free, then one copy puts it where a fast loop can read it.
     const gpa = std.testing.allocator;
-    var abuf = [_]f32{ 1, 2, 3, 4, 5, 6 };          // (2,3)
-    var bbuf = [_]f32{ 7, 8, 9, 10, 11, 12 };       // (2,3), want its transpose
+    var abuf = [_]f32{ 1, 2, 3, 4, 5, 6 }; // (2,3)
+    var bbuf = [_]f32{ 7, 8, 9, 10, 11, 12 }; // (2,3), want its transpose
 
     const a = try Tensor.init(&abuf, &.{ 2, 3 });
-    const bt = try (try Tensor.init(&bbuf, &.{ 2, 3 })).transpose();  // (3,2) view
+    const bt = try (try Tensor.init(&bbuf, &.{ 2, 3 })).transpose(); // (3,2) view
     try std.testing.expect(!bt.isContiguous());
 
     const scratch = try gpa.alloc(f32, bt.numel());
@@ -150,21 +168,30 @@ test "matmul: agrees with pytorch, exactly" {
     const cases = [_]Case{
         .{
             .name = "small",
-            .m = 2,  .k = 3,   .n = 2,
+            .m = 2,
+            .k = 3,
+            .n = 2,
             .spots = &.{ .{ 0, 4 }, .{ 1, 3 }, .{ 2, 4 }, .{ 3, -3 } },
-            .sum = 8, .abs_sum = 14,
+            .sum = 8,
+            .abs_sum = 14,
         },
         .{
             .name = "tall",
-            .m = 64, .k = 768, .n = 8,
+            .m = 64,
+            .k = 768,
+            .n = 8,
             .spots = &.{ .{ 0, -4 }, .{ 1, 1 }, .{ 8, 0 }, .{ 256, -2 }, .{ 511, -4 } },
-            .sum = -7, .abs_sum = 1501,
+            .sum = -7,
+            .abs_sum = 1501,
         },
         .{
             .name = "gpt2 qkv, 16 tokens",
-            .m = 16, .k = 768, .n = 2304,
+            .m = 16,
+            .k = 768,
+            .n = 2304,
             .spots = &.{ .{ 0, 3 }, .{ 1, -2 }, .{ 2304, 1 }, .{ 18432, 1 }, .{ 36863, -2 } },
-            .sum = -10, .abs_sum = 112414,
+            .sum = -10,
+            .abs_sum = 112414,
         },
     };
 
@@ -200,4 +227,71 @@ test "matmul: agrees with pytorch, exactly" {
         try std.testing.expectEqual(c.sum, sum);
         try std.testing.expectEqual(c.abs_sum, abs_sum);
     }
+}
+
+test "embed: one row per token, hand checkable" {
+    // Four values per row makes the arithmetic obvious on sight, and the two
+    // tables use different magnitudes so a swapped lookup is unmistakable.
+    //
+    //   wte (4,3)              wpe (2,3)
+    //     row0   1   2   3       row0   100   200   300
+    //     row1   4   5   6       row1  1000  2000  3000
+    //     row2   7   8   9
+    //     row3  10  11  12
+    var wte_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var wpe_buf = [_]f32{ 100, 200, 300, 1000, 2000, 3000 };
+    const wte = try Tensor.init(&wte_buf, &.{ 4, 3 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 3 });
+
+    const ids = [_]u64{ 2, 0 };
+    var dst: [6]f32 = undefined;
+    const x = try embed(wte, wpe, &ids, &dst);
+
+    // position 0 holds token 2:  wte[2] + wpe[0] =    7+100,   8+200,   9+300
+    // position 1 holds token 0:  wte[0] + wpe[1] =   1+1000,  2+2000,  3+3000
+    try std.testing.expectEqualSlices(f32, &.{ 107, 208, 309, 1001, 2002, 3003 }, &dst);
+    try std.testing.expectEqual([4]u64{ 2, 3, 1, 1 }, x.shape);
+    try std.testing.expectEqual(@as(f32, 2002), x.at(.{ 1, 1 }));
+}
+
+test "embed: the position index is the position, not the token" {
+    // The same token at two positions must come out differently, and two
+    // different tokens at the same position must differ by the token only.
+    // Swapping `id` and `i` in the two row() calls passes the test above.
+    var wte_buf = [_]f32{ 1, 2, 3, 4 };      // (4,1)
+    var wpe_buf = [_]f32{ 10, 20, 30, 40 };  // (4,1)
+    const wte = try Tensor.init(&wte_buf, &.{ 4, 1 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 4, 1 });
+
+    const same_twice = [_]u64{ 1, 1 };       // token 1 at positions 0 and 1
+    var dst: [2]f32 = undefined;
+    _ = try embed(wte, wpe, &same_twice, &dst);
+    // wte[1]=2, so 2+10 and 2+20
+    try std.testing.expectEqualSlices(f32, &.{ 12, 22 }, &dst);
+}
+
+test "embed: guards, including the two row() gives for free" {
+    var wte_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var wpe_buf = [_]f32{ 100, 200, 300, 1000, 2000, 3000 };
+    const wte = try Tensor.init(&wte_buf, &.{ 4, 3 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 3 });
+    var dst: [6]f32 = undefined;
+    const ids = [_]u64{ 2, 0 };
+
+    var too_small: [3]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, embed(wte, wpe, &ids, &too_small));
+
+    const v = try Tensor.init(&wte_buf, &.{12});
+    try std.testing.expectError(TensorError.NotAMatrix, embed(v, wpe, &ids, &dst));
+
+    // a token id past the end of the vocabulary. row() rejects it, so embed
+    // never has to check the vocabulary size itself.
+    const bad_id = [_]u64{ 99, 0 };
+    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &bad_id, &dst));
+
+    // more positions than wpe has rows. on the real model wpe has 1024 rows,
+    // so this same guard is what enforces GPT-2's context limit.
+    const too_long = [_]u64{ 0, 1, 2 };
+    var nine: [9]f32 = undefined;
+    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &too_long, &nine));
 }

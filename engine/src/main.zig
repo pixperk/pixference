@@ -7,8 +7,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const print = std.debug.print;
 
-    if (args.len < 2) {
-        print("usage: <path to model.safetensors>\n", .{});
+    if (args.len < 3) {
+        print("usage: engine <path to model.safetensors> <token id> [token id ...]\n", .{});
+        print("  e.g. engine $PIX_WEIGHTS 1169 3797 3332     (\"the cat sat\")\n", .{});
         std.process.exit(1);
     }
 
@@ -44,14 +45,43 @@ pub fn main(init: std.process.Init) !void {
         bias.len, bias[0], bias[1], bias[2],
     });
 
-    const wte_data = try archive.tensorF32("wte.weight");
-    const wte = try engine.tensors.Tensor.init(wte_data, &.{ 50257, 768 });
-    print("\nwte  rank {d}  shape {any}  strides {any}  numel {d}  contiguous {}\n", .{
-        wte.rank, wte.shape, wte.strides, wte.numel(), wte.isContiguous(),
-    });
+    // Build both tables from the shapes in the file's own header, so no
+    // dimension is written down here. GPT-2 medium would need no change.
+    const Tensor = engine.tensors.Tensor;
+    const wte_info = archive.tensors.get("wte.weight") orelse {
+        print("wte.weight is not in this file\n", .{});
+        std.process.exit(1);
+    };
+    const wpe_info = archive.tensors.get("wpe.weight") orelse {
+        print("wpe.weight is not in this file\n", .{});
+        std.process.exit(1);
+    };
+    const wte = try Tensor.init(try archive.tensorF32("wte.weight"), wte_info.shape);
+    const wpe = try Tensor.init(try archive.tensorF32("wpe.weight"), wpe_info.shape);
+    const d = wte.shape[1];
+    print("\nwte {any}  wpe {any}  width {d}\n", .{ wte.shape[0..2], wpe.shape[0..2], d });
 
-    const the = try wte.row(1169); // token 1169 is 'the'
-    print("wte.row(1169) len {d}  first4 {d} {d} {d} {d}\n", .{
-        the.data.len, the.at(.{0}), the.at(.{1}), the.at(.{2}), the.at(.{3}),
-    });
+    // token ids off the command line. a tokenizer replaces this later and
+    // nothing else has to change.
+    const ids = try arena.alloc(u64, args.len - 2);
+    for (args[2..], 0..) |arg, i| {
+        ids[i] = std.fmt.parseInt(u64, arg, 10) catch |err| {
+            print("argument {d}, {s}, is not a token id: {s}\n", .{ i + 2, arg, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
+
+    const x_buf = try arena.alloc(f32, ids.len * d);
+    const x = engine.ops.embed(wte, wpe, ids, x_buf) catch |err| {
+        print("embed failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    print("\nstage 0, wte[ids] + wpe[:T]   shape {any}\n", .{x.shape[0..2]});
+    for (0..x.shape[0]) |i| {
+        const r = try x.row(i);
+        print("  pos {d:2}  token {d:6}   {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+            i, ids[i], r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
+        });
+    }
 }
