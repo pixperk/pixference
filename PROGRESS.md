@@ -118,3 +118,11 @@ hand written @Vector(8, f32) against it, same shape, two runs:
 
 - every row is normalized using its own elements. so what if i had made the typo in the layernorm function and written x.row(0) instead of x.row(i)? the bug which should have come was not there, because the mean and variance of the data were structured so that they produce the same output.
 - so there's a learning that while testing you shouldn't use symmetrical data, as bugs can hide.
+- the accumulator for the layer norm was f64, so i narrowed it to f32 before the write loop so that we get simd.
+- i used biased variance, n, not n-1, just to match pytorch's number.
+
+```
+biased    (n)     -0.042635925     matches pytorch
+unbiased  (n-1)   -0.042610552     misses, the tolerance is 1e-4
+```
+- i had tensorf32 return a const slice, because most of the time its data would be read.
