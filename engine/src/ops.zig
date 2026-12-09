@@ -124,3 +124,80 @@ test "matmul: a transposed operand works once materialised" {
     // 1*7 + 2*8 + 3*9 = 50 and 1*10 + 2*11 + 3*12 = 68
     try std.testing.expectEqualSlices(f32, &.{ 50, 68, 122, 167 }, &cbuf);
 }
+
+// Cross-check against PyTorch. The inputs are small integers held in f32,
+// chosen so every product and partial sum is an exact integer far below
+// 2^24, which makes the whole matmul exact. So this compares with ZERO
+// tolerance: no `approxEq`, no 1e-4. A tolerance belongs in the forward
+// pass, where 768 additions happen in an order nobody controls.
+//
+// The expected values come from `ref/matmul_check.py`, saved in
+// `ref/matmul_check_output.txt`. Regenerate with:
+//     cd ref && ./.venv/bin/python -I matmul_check.py
+test "matmul: agrees with pytorch, exactly" {
+    const gpa = std.testing.allocator;
+
+    const Case = struct {
+        name: []const u8,
+        m: usize,
+        k: usize,
+        n: usize,
+        spots: []const struct { usize, f32 },
+        sum: f32,
+        abs_sum: f32,
+    };
+
+    const cases = [_]Case{
+        .{
+            .name = "small",
+            .m = 2,  .k = 3,   .n = 2,
+            .spots = &.{ .{ 0, 4 }, .{ 1, 3 }, .{ 2, 4 }, .{ 3, -3 } },
+            .sum = 8, .abs_sum = 14,
+        },
+        .{
+            .name = "tall",
+            .m = 64, .k = 768, .n = 8,
+            .spots = &.{ .{ 0, -4 }, .{ 1, 1 }, .{ 8, 0 }, .{ 256, -2 }, .{ 511, -4 } },
+            .sum = -7, .abs_sum = 1501,
+        },
+        .{
+            .name = "gpt2 qkv, 16 tokens",
+            .m = 16, .k = 768, .n = 2304,
+            .spots = &.{ .{ 0, 3 }, .{ 1, -2 }, .{ 2304, 1 }, .{ 18432, 1 }, .{ 36863, -2 } },
+            .sum = -10, .abs_sum = 112414,
+        },
+    };
+
+    for (cases) |c| {
+        const a_buf = try gpa.alloc(f32, c.m * c.k);
+        defer gpa.free(a_buf);
+        const b_buf = try gpa.alloc(f32, c.k * c.n);
+        defer gpa.free(b_buf);
+        const c_buf = try gpa.alloc(f32, c.m * c.n);
+        defer gpa.free(c_buf);
+
+        // the same two formulas the python script uses
+        for (a_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) - 3;
+        for (b_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) - 2;
+
+        const a = try Tensor.init(a_buf, &.{ c.m, c.k });
+        const b = try Tensor.init(b_buf, &.{ c.k, c.n });
+        _ = try matmul(a, b, c_buf);
+
+        for (c.spots) |spot| {
+            const idx, const want = spot;
+            try std.testing.expectEqual(want, c_buf[idx]);
+        }
+
+        // the spot checks catch a wrong element. the sums catch any indexing
+        // error that merely permutes the output, which spot checks can miss.
+        var sum: f32 = 0;
+        var abs_sum: f32 = 0;
+        for (c_buf) |v| {
+            sum += v;
+            abs_sum += @abs(v);
+        }
+        try std.testing.expectEqual(c.sum, sum);
+        try std.testing.expectEqual(c.abs_sum, abs_sum);
+    }
+}
