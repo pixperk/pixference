@@ -140,6 +140,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    // `zig build bench`. Hardcoded to ReleaseFast rather than following
+    // -Doptimize: a Debug benchmark times the bounds checks, not the maths, and
+    // a number measured that way is worse than no number.
+    const bench = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "engine", .module = mod }},
+        }),
+    });
+    const bench_step = b.step("bench", "Run benchmarks (always ReleaseFast)");
+    bench_step.dependOn(&b.addRunArtifact(bench).step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

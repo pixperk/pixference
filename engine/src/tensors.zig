@@ -14,6 +14,12 @@ pub const TensorError = error{
     /// The last stride is not 1, so a row is scattered through memory and
     /// cannot be expressed as a slice. True of a transposed view.
     RowNotContiguous,
+    /// The tensor is a view whose strides do not match its shape, so it cannot
+    /// be walked as a flat array.
+    NotContiguous,
+    /// Two operands disagree on the dimension they are contracted over: for
+    /// A(M,K) @ B(K,N), A's second dimension must equal B's first.
+    InnerDimensionMismatch,
     IndexOutOfRange,
 };
 

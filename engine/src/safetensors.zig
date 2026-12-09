@@ -463,7 +463,7 @@ test "tensorF32: the returned slice really is under-aligned" {
     // If this ever becomes []f32 instead of []align(1) f32, a cast somewhere
     // started lying about alignment and ReleaseFast will do something undefined.
     try std.testing.expectEqualStrings(
-        "[]align(1) const f32",
+        "[]align(1) f32",
         @typeName(@typeInfo(@typeInfo(@TypeOf(Archive.tensorF32)).@"fn".return_type.?).error_union.payload),
     );
 }
