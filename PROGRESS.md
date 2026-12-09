@@ -126,3 +126,4 @@ biased    (n)     -0.042635925     matches pytorch
 unbiased  (n-1)   -0.042610552     misses, the tolerance is 1e-4
 ```
 - i had tensorf32 return a const slice, because most of the time its data would be read.
+- these tensor operations are categorized in 3 categories. one is a normal matrix, where you have rank 2, so column and row. second is that the whole data is treated as one row, like in gelu. and then in layernorm and softmax, we actually normalize it based on the last dimension, and all the data is divided into runs based on that dimension.

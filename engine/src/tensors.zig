@@ -1,38 +1,29 @@
+//! a flat run of floats read as a shaped array. a tensor is a view: it owns
+//! nothing and allocates nothing.
+
 const std = @import("std");
 const Io = std.Io;
 
-/// `Overflow` is in here because the shape product is computed with
-/// `std.math.mul`. Zig error tags are global, so std's `error.Overflow` is
-/// this same value and coerces into the set.
 pub const TensorError = error{
     TooManyDimensions,
     ZeroDimensions,
-    /// A buffer length disagrees with the product of the shape.
-    ShapeMismatch,
-    Overflow,
+    ShapeMismatch, // buffer length disagrees with the shape product
+    Overflow, // std.math.mul on the shape product; zig error tags are global
     NotAMatrix,
     NotAVector,
-    /// The last stride is not 1, so a row is scattered through memory and
-    /// cannot be expressed as a slice. True of a transposed view.
-    RowNotContiguous,
-    /// The tensor is a view whose strides do not match its shape, so it cannot
-    /// be walked as a flat array.
-    NotContiguous,
-    /// Two operands disagree on the dimension they are contracted over: for
-    /// A(M,K) @ B(K,N), A's second dimension must equal B's first.
-    InnerDimensionMismatch,
+    RowNotContiguous, // last stride is not 1, so a row is not a slice
+    NotContiguous, // strides do not match the shape, cannot walk flat
+    InnerDimensionMismatch, // A(M,K) @ B(K,N) needs A's K to equal B's K
     IndexOutOfRange,
 };
 
 pub const Tensor = struct {
-    /// Borrows, and points into the mmap. Const because the mmap is a
-    /// read-only view of a file: a tensor reads, it never writes. Ops write
-    /// into a plain []f32 the caller owns and wrap it on the way out.
-    data: []align(1) const f32,
-    shape: [4]u64,
-    strides: [4]u64,
-    rank: u8,
+    data: []align(1) const f32, // borrows, points into the mmap, read only
+    shape: [4]u64, // elements along each dimension
+    strides: [4]u64, // elements to step to move one along a dimension
+    rank: u8, // how many slots are real; the rest are shape 1
 
+    // seed the last stride at 1, fill leftwards
     pub fn init(data: []align(1) const f32, shape: []const u64) TensorError!Tensor {
         if (shape.len > 4) return TensorError.TooManyDimensions;
         if (shape.len == 0) return TensorError.ZeroDimensions;
@@ -60,6 +51,7 @@ pub const Tensor = struct {
         };
     }
 
+    // through the strides, so it is right on a transposed view
     pub fn at(self: Tensor, idx: anytype) f32 {
         var off: u64 = 0;
         comptime std.debug.assert(idx.len <= 4);
@@ -70,6 +62,7 @@ pub const Tensor = struct {
         return self.data[off];
     }
 
+    // same arithmetic as at(), but the address. read only
     pub fn ptr(self: Tensor, idx: anytype) *align(1) const f32 {
         var off: u64 = 0;
         comptime std.debug.assert(idx.len <= 4);
@@ -80,6 +73,7 @@ pub const Tensor = struct {
         return &self.data[off];
     }
 
+    // strides match the shape, so data can be walked flat
     pub fn isContiguous(self: Tensor) bool {
         var strides: [4]u64 = @splat(0);
 
@@ -94,10 +88,12 @@ pub const Tensor = struct {
         return std.mem.eql(u64, strides[0..self.rank], self.strides[0..self.rank]);
     }
 
+    // absent dimensions are 1, so no rank check
     pub fn numel(self: Tensor) u64 {
         return self.shape[0] * self.shape[1] * self.shape[2] * self.shape[3];
     }
 
+    // view -> dense, in view order. caller allocates: align 4 in, align 1 out, panics
     pub fn toContiguous(self: Tensor, dst: []f32) TensorError!Tensor {
         if (dst.len != self.numel()) return TensorError.ShapeMismatch;
 
@@ -117,6 +113,7 @@ pub const Tensor = struct {
         return try Tensor.init(dst, self.shape[0..self.rank]);
     }
 
+    // swaps the dims and their strides. free; operating on the result is not
     pub fn transpose(self: Tensor) TensorError!Tensor {
         if (self.rank != 2) return TensorError.NotAMatrix;
         var result = self;
@@ -125,6 +122,7 @@ pub const Tensor = struct {
         return result;
     }
 
+    // row i as a rank 1 view over the same bytes. matrices only
     pub fn row(self: Tensor, i: u64) TensorError!Tensor {
         if (self.rank != 2) return TensorError.NotAMatrix;
         if (self.strides[1] != 1) return TensorError.RowNotContiguous;

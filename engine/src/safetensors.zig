@@ -1,14 +1,10 @@
-//! The safetensors container format, and nothing else.
+//! the safetensors container format, and nothing else.
 //!
-//! Layout of a .safetensors file:
+//!     [ 8 bytes ][ N bytes of json ][ the rest: packed tensor bytes ]
+//!       u64 le N   the header         offsets are relative to 8 + N
 //!
-//!     [ 8 bytes ][ N bytes of JSON ][ the rest: packed tensor bytes ]
-//!       u64 LE N   the header         offsets in the header are
-//!                                     relative to byte 8 + N
-//!
-//! This file knows about header lengths, dtype strings and byte ranges.
-//! It must not learn that `wte.weight` exists or that 768 is a special
-//! number. That belongs a layer up, so this stays reusable for any model.
+//! knows about byte ranges and dtype strings. must not learn that wte.weight
+//! exists or that 768 is special: that belongs a layer up.
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,12 +19,14 @@ pub const Archive = struct {
     arena: std.heap.ArenaAllocator,
     tensors: Table,
 
+    // unmaps, closes, and drops the arena holding the names
     pub fn deinit(self: *Archive, io: Io) void {
         self.arena.deinit();
         self.mmap.destroy(io);
         self.file.close(io);
     }
 
+    // align(1): data starts at 8 + header_size, 14291 for gpt-2, not a multiple of 4
     pub fn tensorF32(self: *const Archive, name: []const u8) ![]align(1) const f32 {
         const info = self.tensors.get(name) orelse return error.NotFound;
         if (info.dtype != .F32) return error.DTypeMismatch;
@@ -40,6 +38,7 @@ pub const Archive = struct {
 pub const DType = enum {
     F32,
 
+    // bytes per element, for checking a range against a shape
     pub fn size(self: DType) usize {
         return switch (self) {
             .F32 => 4,
@@ -55,6 +54,8 @@ const JsonEntry = struct {
     data_offsets: [2]u64,
 };
 
+// mmap, parse the header, build the name to offset table, validate it.
+// mmap not read: pages fault in as touched, so startup does not wait on 548 MB
 pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8) !Archive {
     const current_dir = Io.Dir.cwd();
     const file = try current_dir.openFile(io, path, .{ .mode = .read_only, .allow_directory = false });
@@ -86,6 +87,7 @@ pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8) !Archive {
     return Archive{ .file = file, .mmap = mmap, .header = header, .data_start = metadata_len, .arena = arena, .tensors = tensors };
 }
 
+// json header -> name keyed table. keys are duped, the json does not outlive this
 fn parseTensors(gpa: std.mem.Allocator, header: []const u8) !Table {
     var table: Table = .empty;
     errdefer {
@@ -126,6 +128,7 @@ fn parseTensors(gpa: std.mem.Allocator, header: []const u8) !Table {
 
 const ValidationError = error{ SizeMismatch, OffsetsNotContiguous, InvalidRange };
 
+// byte range must match the shape product. reversed range first: end - begin panics
 fn validateSizes(table: Table) !void {
     for (table.values()) |info| {
         if (info.end < info.begin) return ValidationError.InvalidRange;
@@ -138,10 +141,13 @@ fn validateSizes(table: Table) !void {
         }
     }
 }
+// sort by offset, which the header does not promise
 fn byBegin(_: void, a: TensorInfo, b: TensorInfo) bool {
     return a.begin < b.begin;
 }
 
+// first starts at 0, each begins where the last ended, the last ends at the end.
+// a hole, an overlap or a stray byte means the header lies
 fn validateContiguity(gpa: std.mem.Allocator, table: Table, data_size: usize) !void {
     const infoList = try gpa.dupe(TensorInfo, table.values());
     defer gpa.free(infoList);
@@ -156,6 +162,7 @@ fn validateContiguity(gpa: std.mem.Allocator, table: Table, data_size: usize) !v
     if (cursor != data_size) return ValidationError.OffsetsNotContiguous;
 }
 
+// frees the duped names, for the error paths where no Archive ever owns the table
 fn freeKeys(table: Table, gpa: std.mem.Allocator) void {
     var it = table.iterator();
     while (it.next()) |entry| {

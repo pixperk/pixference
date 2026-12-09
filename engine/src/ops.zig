@@ -1,8 +1,42 @@
+//! the kernels. each writes into a dst slice the caller owns, none allocate.
+//!
+//! matrix       the shape is the operation. rank 2 only
+//! row          the last dimension is the axis, the rest are independent rows
+//! elementwise  the shape is irrelevant, walk data flat
+
 const std = @import("std");
 const tensors = @import("tensors.zig");
 const Tensor = tensors.Tensor;
 const TensorError = tensors.TensorError;
 
+// -------------------------------------------------------------------------
+// embedding
+// -------------------------------------------------------------------------
+
+// wte[id] + wpe[pos], one row per token. pos is the slot, not the id
+pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError!Tensor {
+    if (wte.rank != 2 or wpe.rank != 2) return TensorError.NotAMatrix;
+    if (wte.shape[1] != wpe.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != ids.len * wte.shape[1]) return TensorError.ShapeMismatch;
+
+    const d = wte.shape[1];
+
+    for (ids, 0..) |id, i| {
+        const tok = try wte.row(id);
+        const pos = try wpe.row(i);
+        for (0..d) |c| {
+            dst[i * d + c] = tok.data[c] + pos.data[c];
+        }
+    }
+
+    return Tensor.init(dst, &.{ ids.len, d });
+}
+
+// -------------------------------------------------------------------------
+// matrix
+// -------------------------------------------------------------------------
+
+// C(M,N) = A(M,K) @ B(K,N). j innermost: contiguous reads, 13x, and llvm vectorises it
 pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
     if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
@@ -26,69 +60,81 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     return tensors.Tensor.init(dst, &.{ M, N });
 }
 
-pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError!Tensor {
-    if (wte.rank != 2 or wpe.rank != 2) return TensorError.NotAMatrix;
-    if (wte.shape[1] != wpe.shape[1]) return TensorError.InnerDimensionMismatch;
-    if (dst.len != ids.len * wte.shape[1]) return TensorError.ShapeMismatch;
+// -------------------------------------------------------------------------
+// row reductions
+// -------------------------------------------------------------------------
 
-    const d = wte.shape[1];
-
-    for (ids, 0..) |id, i| {
-        const tok = try wte.row(id);
-        const pos = try wpe.row(i);
-        for (0..d) |c| {
-            dst[i * d + c] = tok.data[c] + pos.data[c];
-        }
-    }
-
-    return Tensor.init(dst, &.{ ids.len, d });
-}
-
+// each row to mean 0 variance 1, then the learned gamma and beta. eps is the caller's
 pub fn layernorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: f32, dst: []f32) TensorError!Tensor {
-    if (x.rank != 2) return TensorError.NotAMatrix;
     if (gamma.rank != 1 or beta.rank != 1) return TensorError.NotAVector;
     if (!x.isContiguous()) return TensorError.NotContiguous;
 
-    const T = x.shape[0];
-    const d = x.shape[1];
+    const row_len = x.shape[x.rank - 1];
+    const n_rows = x.numel() / row_len;
 
-    if (gamma.shape[0] != d or beta.shape[0] != d) return TensorError.ShapeMismatch;
-    if (dst.len != T * d) return TensorError.ShapeMismatch;
+    if (gamma.shape[0] != row_len or beta.shape[0] != row_len) return TensorError.ShapeMismatch;
+    if (dst.len != x.numel()) return TensorError.ShapeMismatch;
 
-    const dn: f64 = @floatFromInt(d);
+    const dn: f64 = @floatFromInt(row_len);
 
-    for (0..T) |i| {
-        const r = try x.row(i);
+    for (0..n_rows) |r| {
+        const base = r * row_len;
+        const row = x.data[base..][0..row_len];
 
         var sum: f64 = 0;
-        for (0..d) |c| {
-            sum += r.data[c];
-        }
+        for (row) |v| sum += v;
         const mu: f32 = @floatCast(sum / dn);
 
         sum = 0;
-        for (0..d) |c| {
-            const dev = r.data[c] - mu;
+        for (row) |v| {
+            const dev = v - mu;
             sum += dev * dev;
         }
-
-        // biased: divided by d, not d - 1
-        // Biased: divided by d, not d - 1. The unbiased estimator gives
-        // -0.042610552 where pytorch gives -0.042635925, which misses the
-        // 1e-4 tolerance.
+        // biased: / row_len, not row_len - 1. unbiased gives -0.042610552, pytorch -0.042635925
         const vari = sum / dn;
 
         const inv: f32 = @floatCast(1 / @sqrt(vari + eps));
 
-        const base = i * d;
-        for (0..d) |c| {
-            dst[base + c] = (r.data[c] - mu) * inv * gamma.data[c] + beta.data[c];
+        for (0..row_len) |c| {
+            dst[base + c] = (row[c] - mu) * inv * gamma.data[c] + beta.data[c];
         }
     }
 
-    return Tensor.init(dst, &.{ T, d });
+    return Tensor.init(dst, x.shape[0..x.rank]);
 }
 
+// each row becomes a distribution. -inf falls out as 0, which is how the mask works
+pub fn softmax(x: Tensor, dst: []f32) TensorError!Tensor {
+    if (!x.isContiguous()) return TensorError.NotContiguous;
+    if (dst.len != x.numel()) return TensorError.ShapeMismatch;
+    const row_len = x.shape[x.rank - 1];
+    const n_rows = x.numel() / row_len;
+    for (0..n_rows) |r| {
+        const base = r * row_len;
+        const row = x.data[base..][0..row_len];
+        // c keeps @exp from overflowing
+        var c = row[0];
+        for (row[1..]) |v| c = @max(c, v);
+        var sum: f64 = 0;
+        for (0..row_len) |j| {
+            const exp = @exp(row[j] - c);
+            dst[base + j] = exp;
+            sum += exp;
+        }
+
+        for (0..row_len) |j| {
+            const res: f32 = @floatCast(dst[base + j] / sum);
+            dst[base + j] = res;
+        }
+    }
+    return Tensor.init(dst, x.shape[0..x.rank]);
+}
+
+// -------------------------------------------------------------------------
+// elementwise
+// -------------------------------------------------------------------------
+
+// the tanh form, gpt-2's gelu_new. the erf form is off by 4.7e-4 and misses 1e-4
 pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
     if (!x.isContiguous()) return TensorError.NotContiguous;
     if (dst.len != x.numel()) return TensorError.ShapeMismatch;
@@ -105,6 +151,7 @@ pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
     return Tensor.init(dst, x.shape[0..x.rank]);
 }
 
+// acc += src. the residual: one buffer carries the stream, each block adds into it
 pub fn addInto(src: Tensor, acc: []f32) TensorError!Tensor {
     if (!src.isContiguous()) return TensorError.NotContiguous;
     if (acc.len != src.numel()) return TensorError.ShapeMismatch;
@@ -112,9 +159,76 @@ pub fn addInto(src: Tensor, acc: []f32) TensorError!Tensor {
     return Tensor.init(acc, src.shape[0..src.rank]);
 }
 
-// ---------------------------------------------------------------------------
+// -------------------------------------------------------------------------
 // tests
-// ---------------------------------------------------------------------------
+// -------------------------------------------------------------------------
+
+test "embed: one row per token, hand checkable" {
+    // Four values per row makes the arithmetic obvious on sight, and the two
+    // tables use different magnitudes so a swapped lookup is unmistakable.
+    //
+    //   wte (4,3)              wpe (2,3)
+    //     row0   1   2   3       row0   100   200   300
+    //     row1   4   5   6       row1  1000  2000  3000
+    //     row2   7   8   9
+    //     row3  10  11  12
+    var wte_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var wpe_buf = [_]f32{ 100, 200, 300, 1000, 2000, 3000 };
+    const wte = try Tensor.init(&wte_buf, &.{ 4, 3 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 3 });
+
+    const ids = [_]u64{ 2, 0 };
+    var dst: [6]f32 = undefined;
+    const x = try embed(wte, wpe, &ids, &dst);
+
+    // position 0 holds token 2:  wte[2] + wpe[0] =    7+100,   8+200,   9+300
+    // position 1 holds token 0:  wte[0] + wpe[1] =   1+1000,  2+2000,  3+3000
+    try std.testing.expectEqualSlices(f32, &.{ 107, 208, 309, 1001, 2002, 3003 }, &dst);
+    try std.testing.expectEqual([4]u64{ 2, 3, 1, 1 }, x.shape);
+    try std.testing.expectEqual(@as(f32, 2002), x.at(.{ 1, 1 }));
+}
+
+test "embed: the position index is the position, not the token" {
+    // The same token at two positions must come out differently, and two
+    // different tokens at the same position must differ by the token only.
+    // Swapping `id` and `i` in the two row() calls passes the test above.
+    var wte_buf = [_]f32{ 1, 2, 3, 4 }; // (4,1)
+    var wpe_buf = [_]f32{ 10, 20, 30, 40 }; // (4,1)
+    const wte = try Tensor.init(&wte_buf, &.{ 4, 1 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 4, 1 });
+
+    const same_twice = [_]u64{ 1, 1 }; // token 1 at positions 0 and 1
+    var dst: [2]f32 = undefined;
+    _ = try embed(wte, wpe, &same_twice, &dst);
+    // wte[1]=2, so 2+10 and 2+20
+    try std.testing.expectEqualSlices(f32, &.{ 12, 22 }, &dst);
+}
+
+test "embed: guards, including the two row() gives for free" {
+    var wte_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var wpe_buf = [_]f32{ 100, 200, 300, 1000, 2000, 3000 };
+    const wte = try Tensor.init(&wte_buf, &.{ 4, 3 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 3 });
+    var dst: [6]f32 = undefined;
+    const ids = [_]u64{ 2, 0 };
+
+    var too_small: [3]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, embed(wte, wpe, &ids, &too_small));
+
+    const v = try Tensor.init(&wte_buf, &.{12});
+    try std.testing.expectError(TensorError.NotAMatrix, embed(v, wpe, &ids, &dst));
+
+    // a token id past the end of the vocabulary. row() rejects it, so embed
+    // never has to check the vocabulary size itself.
+    const bad_id = [_]u64{ 99, 0 };
+    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &bad_id, &dst));
+
+    // more positions than wpe has rows. on the real model wpe has 1024 rows,
+    // so this same guard is what enforces GPT-2's context limit.
+    const too_long = [_]u64{ 0, 1, 2 };
+    var nine: [9]f32 = undefined;
+    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &too_long, &nine));
+}
 
 test "matmul: the case you can check on paper" {
     //  [ 1 2 3 ]   [  7  8 ]     [  58  64 ]
@@ -297,73 +411,6 @@ test "matmul: agrees with pytorch, exactly" {
     }
 }
 
-test "embed: one row per token, hand checkable" {
-    // Four values per row makes the arithmetic obvious on sight, and the two
-    // tables use different magnitudes so a swapped lookup is unmistakable.
-    //
-    //   wte (4,3)              wpe (2,3)
-    //     row0   1   2   3       row0   100   200   300
-    //     row1   4   5   6       row1  1000  2000  3000
-    //     row2   7   8   9
-    //     row3  10  11  12
-    var wte_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    var wpe_buf = [_]f32{ 100, 200, 300, 1000, 2000, 3000 };
-    const wte = try Tensor.init(&wte_buf, &.{ 4, 3 });
-    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 3 });
-
-    const ids = [_]u64{ 2, 0 };
-    var dst: [6]f32 = undefined;
-    const x = try embed(wte, wpe, &ids, &dst);
-
-    // position 0 holds token 2:  wte[2] + wpe[0] =    7+100,   8+200,   9+300
-    // position 1 holds token 0:  wte[0] + wpe[1] =   1+1000,  2+2000,  3+3000
-    try std.testing.expectEqualSlices(f32, &.{ 107, 208, 309, 1001, 2002, 3003 }, &dst);
-    try std.testing.expectEqual([4]u64{ 2, 3, 1, 1 }, x.shape);
-    try std.testing.expectEqual(@as(f32, 2002), x.at(.{ 1, 1 }));
-}
-
-test "embed: the position index is the position, not the token" {
-    // The same token at two positions must come out differently, and two
-    // different tokens at the same position must differ by the token only.
-    // Swapping `id` and `i` in the two row() calls passes the test above.
-    var wte_buf = [_]f32{ 1, 2, 3, 4 }; // (4,1)
-    var wpe_buf = [_]f32{ 10, 20, 30, 40 }; // (4,1)
-    const wte = try Tensor.init(&wte_buf, &.{ 4, 1 });
-    const wpe = try Tensor.init(&wpe_buf, &.{ 4, 1 });
-
-    const same_twice = [_]u64{ 1, 1 }; // token 1 at positions 0 and 1
-    var dst: [2]f32 = undefined;
-    _ = try embed(wte, wpe, &same_twice, &dst);
-    // wte[1]=2, so 2+10 and 2+20
-    try std.testing.expectEqualSlices(f32, &.{ 12, 22 }, &dst);
-}
-
-test "embed: guards, including the two row() gives for free" {
-    var wte_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    var wpe_buf = [_]f32{ 100, 200, 300, 1000, 2000, 3000 };
-    const wte = try Tensor.init(&wte_buf, &.{ 4, 3 });
-    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 3 });
-    var dst: [6]f32 = undefined;
-    const ids = [_]u64{ 2, 0 };
-
-    var too_small: [3]f32 = undefined;
-    try std.testing.expectError(TensorError.ShapeMismatch, embed(wte, wpe, &ids, &too_small));
-
-    const v = try Tensor.init(&wte_buf, &.{12});
-    try std.testing.expectError(TensorError.NotAMatrix, embed(v, wpe, &ids, &dst));
-
-    // a token id past the end of the vocabulary. row() rejects it, so embed
-    // never has to check the vocabulary size itself.
-    const bad_id = [_]u64{ 99, 0 };
-    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &bad_id, &dst));
-
-    // more positions than wpe has rows. on the real model wpe has 1024 rows,
-    // so this same guard is what enforces GPT-2's context limit.
-    const too_long = [_]u64{ 0, 1, 2 };
-    var nine: [9]f32 = undefined;
-    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &too_long, &nine));
-}
-
 test "layernorm: hand checkable, and each row stands alone" {
     // Row 1 is row 0 times ten. LayerNorm removes the mean and divides by the
     // spread, so scaling a row changes nothing: both rows must come out the
@@ -449,9 +496,6 @@ test "layernorm: guards" {
     const g = try Tensor.init(&gbuf, &.{3});
     const b = try Tensor.init(&bbuf, &.{3});
 
-    const x3 = try Tensor.init(&xbuf, &.{ 1, 2, 3 });
-    try std.testing.expectError(TensorError.NotAMatrix, layernorm(x3, g, b, 1e-5, &dst));
-
     const g2d = try Tensor.init(&gbuf, &.{ 3, 1 });
     try std.testing.expectError(TensorError.NotAVector, layernorm(x, g2d, b, 1e-5, &dst));
     try std.testing.expectError(TensorError.NotAVector, layernorm(x, g, g2d, 1e-5, &dst));
@@ -492,6 +536,136 @@ test "layernorm: rows do not borrow each other's statistics" {
         try std.testing.expectApproxEqAbs(w, dst[c], 1e-6);
         try std.testing.expectApproxEqAbs(w, dst[7 - c], 1e-6);
     }
+}
+
+test "layernorm: rank 3 is the same rows as rank 2" {
+    // Six values, three wide. As (2,3) that is two rows; as (1,2,3) it is
+    // still two rows, because only the last dimension decides. The leading
+    // dimensions say how many rows there are, never where one starts.
+    const vals = [_]f32{ 1, 2, 4, -3, 0.5, 11 };
+    var gbuf = [_]f32{ 2, -1, 0.5 };
+    var bbuf = [_]f32{ 0.25, 0, -1 };
+    const g = try Tensor.init(&gbuf, &.{3});
+    const b = try Tensor.init(&bbuf, &.{3});
+
+    const shapes = [_][]const u64{ &.{ 2, 3 }, &.{ 1, 2, 3 }, &.{ 2, 1, 3 }, &.{ 1, 1, 2, 3 } };
+    var first: [6]f32 = undefined;
+    for (shapes, 0..) |shape, s| {
+        var xbuf = vals;
+        var dst: [6]f32 = undefined;
+        const x = try Tensor.init(&xbuf, shape);
+        const y = try layernorm(x, g, b, 1e-5, &dst);
+
+        try std.testing.expectEqualSlices(u64, shape, y.shape[0..y.rank]);
+        if (s == 0) first = dst else try std.testing.expectEqualSlices(f32, &first, &dst);
+    }
+}
+
+test "softmax: head 0 of the trace, mask included" {
+    // ref/trace_output.txt stage 6 going in, stage 7 coming out, head 0.
+    // The -inf entries are the causal mask: @exp(-inf) is exactly 0, so they
+    // get probability zero with no special case in the kernel.
+    const ninf = -std.math.inf(f32);
+    var xbuf = [_]f32{
+        -0.618140042, ninf,         ninf,
+        1.16505706,   0.166730031,  ninf,
+        0.72496593,   -0.508539796, 0.507682264,
+    };
+    var dst: [9]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 3, 3 });
+    const y = try softmax(x, &dst);
+
+    try std.testing.expectEqual([4]u64{ 3, 3, 1, 1 }, y.shape);
+    const want = [_]f32{
+        1,           0,           0,
+        0.73072952,  0.26927048,  0,
+        0.477105767, 0.138966441, 0.383927822,
+    };
+    for (want, 0..) |w, i| try std.testing.expectApproxEqAbs(w, dst[i], 1e-7);
+
+    // every row is a distribution
+    for (0..3) |r| {
+        const s = dst[r * 3] + dst[r * 3 + 1] + dst[r * 3 + 2];
+        try std.testing.expectApproxEqAbs(@as(f32, 1), s, 1e-6);
+    }
+}
+
+test "softmax: shifting the input by a constant changes nothing" {
+    // exp(x-c)/sum(exp(x-c)) cancels the e^-c, so [1,2,3] and [100,101,102]
+    // must give the same answer bit for bit. Without the max subtraction the
+    // second one is exp(100) three times, which is inf in f32, and inf/inf is
+    // NaN. This is the test that fails if someone deletes the max pass.
+    var lo = [_]f32{ 1, 2, 3 };
+    var hi = [_]f32{ 100, 101, 102 };
+    var dlo: [3]f32 = undefined;
+    var dhi: [3]f32 = undefined;
+
+    _ = try softmax(try Tensor.init(&lo, &.{3}), &dlo);
+    _ = try softmax(try Tensor.init(&hi, &.{3}), &dhi);
+
+    try std.testing.expectEqualSlices(f32, &dlo, &dhi);
+    try std.testing.expectEqualSlices(f32, &.{ 0.0900305733, 0.244728476, 0.665240943 }, &dhi);
+    for (dhi) |v| try std.testing.expect(!std.math.isNan(v));
+
+    // a row of one is a distribution of one
+    var one = [_]f32{42};
+    var done: [1]f32 = undefined;
+    _ = try softmax(try Tensor.init(&one, &.{1}), &done);
+    try std.testing.expectEqual(@as(f32, 1), done[0]);
+}
+
+test "softmax: rows of a rank 3 block do not see each other" {
+    // The shape attention hands over: 2 heads of a 3x3 score matrix, so six
+    // independent rows of three. Head 0 holds the trace values and head 1
+    // holds something else entirely; head 0's answer must be unchanged.
+    const ninf = -std.math.inf(f32);
+    var xbuf = [_]f32{
+        // head 0, the trace
+        -0.618140042, ninf,         ninf,
+        1.16505706,   0.166730031,  ninf,
+        0.72496593,   -0.508539796, 0.507682264,
+        // head 1, unrelated
+        50,           -50,          0,
+        -1,           -1,           -1,
+        0,            100,          -100,
+    };
+    var dst: [18]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 2, 3, 3 });
+    const y = try softmax(x, &dst);
+
+    try std.testing.expectEqual(@as(u8, 3), y.rank);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 3, 3 }, y.shape[0..3]);
+
+    // head 0 is untouched by head 1
+    const want0 = [_]f32{
+        1,           0,           0,
+        0.73072952,  0.26927048,  0,
+        0.477105767, 0.138966441, 0.383927822,
+    };
+    for (want0, 0..) |w, i| try std.testing.expectApproxEqAbs(w, dst[i], 1e-7);
+
+    // all six rows are distributions, head 1's included
+    for (0..6) |r| {
+        const s = dst[r * 3] + dst[r * 3 + 1] + dst[r * 3 + 2];
+        try std.testing.expectApproxEqAbs(@as(f32, 1), s, 1e-6);
+    }
+
+    // head 1 row 1 is three equal scores, so three equal thirds
+    for (dst[12..15]) |v| try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), v, 1e-7);
+}
+
+test "softmax: guards" {
+    var xbuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var dst: [6]f32 = undefined;
+    const x = try Tensor.init(&xbuf, &.{ 2, 3 });
+
+    var too_small: [5]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, softmax(x, &too_small));
+
+    const tr = try x.transpose();
+    try std.testing.expectError(TensorError.NotContiguous, softmax(tr, &dst));
 }
 
 test "gelu: the stage 12 to 13 transition, bit exact" {
