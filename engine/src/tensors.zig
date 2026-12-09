@@ -34,6 +34,40 @@ pub const Tensor = struct {
         };
     }
 
+    pub fn at(self: Tensor, idx: anytype) f32 {
+        var off: u64 = 0;
+        comptime std.debug.assert(idx.len <= 4);
+        inline for (idx, 0..) |i, j| {
+            off += @as(u64, i) * self.strides[j];
+        }
+
+        return self.data[off];
+    }
+
+    pub fn ptr(self: Tensor, idx: anytype) *align(1) f32 {
+        var off: u64 = 0;
+        comptime std.debug.assert(idx.len <= 4);
+        inline for (idx, 0..) |i, j| {
+            off += @as(u64, i) * self.strides[j];
+        }
+
+        return &self.data[off];
+    }
+
+    pub fn isContiguous(self: Tensor) bool {
+        var strides: [4]u64 = @splat(0);
+
+        var i: usize = self.rank;
+        strides[self.rank - 1] = 1;
+
+        while (i > 0) {
+            i -= 1;
+            if (i > 0) strides[i - 1] = strides[i] * self.shape[i];
+        }
+
+        return std.mem.eql(u64, strides[0..self.rank], self.strides[0..self.rank]);
+    }
+
     pub fn numel(self: Tensor) u64 {
         return self.shape[0] * self.shape[1] * self.shape[2] * self.shape[3];
     }
@@ -55,6 +89,14 @@ pub const Tensor = struct {
         }
 
         return try Tensor.init(dst, self.shape[0..self.rank]);
+    }
+
+    pub fn transpose(self: Tensor) !Tensor {
+        if (self.rank != 2) return error.NotAMatrix;
+        var result = self;
+        std.mem.swap(u64, &result.shape[0], &result.shape[1]);
+        std.mem.swap(u64, &result.strides[0], &result.strides[1]);
+        return result;
     }
 };
 
@@ -167,4 +209,108 @@ test "toContiguous: rank 4 with a degenerate dimension" {
     defer gpa.free(dst);
     const c = try t.toContiguous(dst);
     try std.testing.expectEqualSlices(f32, aligned(t.data), aligned(c.data));
+}
+
+test "at and ptr: read and write one element through the strides" {
+    // `at` and `ptr` take an `anytype` tuple, which makes them GENERIC. A generic
+    // body is only type-checked when something calls it with concrete types, so
+    // `_ = &Tensor.at` checks nothing and `zig build` stays green on a broken
+    // body. These calls are the only thing that compiles them at all.
+    var buf: [12]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i);
+    const t = try Tensor.init(&buf, &.{ 3, 4 });
+
+    // flat = i*strides[0] + j*strides[1], strides are (4,1)
+    try std.testing.expectEqual(@as(f32, 9), t.at(.{ 2, 1 })); // 2*4 + 1*1
+    try std.testing.expectEqual(@as(f32, 3), t.at(.{ 0, 3 })); // 0*4 + 3*1
+    try std.testing.expectEqual(@as(f32, 11), t.at(.{ 2, 3 })); // 2*4 + 3*1
+    try std.testing.expectEqual(@as(f32, 0), t.at(.{ 0, 0 }));
+
+    t.ptr(.{ 1, 1 }).* = 777;
+    try std.testing.expectEqual(@as(f32, 777), t.at(.{ 1, 1 }));
+    try std.testing.expectEqual(@as(f32, 777), buf[5]); // and it really wrote to the buffer
+}
+
+test "at: works at every rank" {
+    var buf: [12]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i);
+
+    const v = try Tensor.init(&buf, &.{12});
+    try std.testing.expectEqual(@as(f32, 7), v.at(.{7}));
+
+    const c = try Tensor.init(&buf, &.{ 2, 3, 2 }); // strides (6,2,1)
+    try std.testing.expectEqual(@as(f32, 0), c.at(.{ 0, 0, 0 }));
+    try std.testing.expectEqual(@as(f32, 11), c.at(.{ 1, 2, 1 })); // 6 + 4 + 1
+}
+
+test "isContiguous: true when the strides match the shape" {
+    var buf: [12]f32 = undefined;
+
+    try std.testing.expect((try Tensor.init(&buf, &.{ 3, 4 })).isContiguous());
+    try std.testing.expect((try Tensor.init(&buf, &.{12})).isContiguous());
+    try std.testing.expect((try Tensor.init(&buf, &.{ 2, 1, 2, 3 })).isContiguous());
+
+    // a hand-made transposed view: the strides no longer match the shape
+    var tr = try Tensor.init(&buf, &.{ 3, 4 });
+    tr.shape[0] = 4;
+    tr.shape[1] = 3;
+    tr.strides[0] = 1;
+    tr.strides[1] = 4;
+    try std.testing.expect(!tr.isContiguous());
+}
+
+test "transpose: a view over the same bytes, nothing copied" {
+    var buf: [12]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i);
+    const t = try Tensor.init(&buf, &.{ 3, 4 });
+
+    const tr = try t.transpose();
+    try std.testing.expectEqual([4]u64{ 4, 3, 1, 1 }, tr.shape);
+    try std.testing.expectEqual([4]u64{ 1, 4, 0, 0 }, tr.strides);
+    // the strides assertion above is the one that matters: swapping shape but
+    // not strides, or swapping the wrong pair, still produces a plausible shape.
+    try std.testing.expectEqual(t.data.ptr, tr.data.ptr);
+    try std.testing.expect(!tr.isContiguous());
+
+    // every element agrees with the original, indices flipped
+    for (0..3) |i| for (0..4) |j| {
+        try std.testing.expectEqual(t.at(.{ i, j }), tr.at(.{ j, i }));
+    };
+
+    // transposing twice is the identity
+    const back = try tr.transpose();
+    try std.testing.expectEqual(t.shape, back.shape);
+    try std.testing.expectEqual(t.strides, back.strides);
+    try std.testing.expect(back.isContiguous());
+
+    // and the original was never mutated: `self` arrives by value
+    try std.testing.expectEqual([4]u64{ 3, 4, 1, 1 }, t.shape);
+    try std.testing.expectEqual([4]u64{ 4, 1, 0, 0 }, t.strides);
+}
+
+test "transpose: only matrices" {
+    var buf: [12]f32 = undefined;
+    try std.testing.expectError(error.NotAMatrix, (try Tensor.init(&buf, &.{12})).transpose());
+    try std.testing.expectError(error.NotAMatrix, (try Tensor.init(&buf, &.{ 2, 3, 2 })).transpose());
+}
+
+test "transpose then toContiguous: the view and the copy agree everywhere" {
+    // the two functions together: a free transpose, then materialised once.
+    const gpa = std.testing.allocator;
+    var buf: [12]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i);
+
+    const tr = try (try Tensor.init(&buf, &.{ 3, 4 })).transpose();
+    const dst = try gpa.alloc(f32, tr.numel());
+    defer gpa.free(dst);
+    const dense = try tr.toContiguous(dst);
+
+    try std.testing.expect(!tr.isContiguous());
+    try std.testing.expect(dense.isContiguous());
+    try std.testing.expectEqual(tr.shape, dense.shape);
+
+    // materialising must not change what any index returns
+    for (0..4) |i| for (0..3) |j| {
+        try std.testing.expectEqual(tr.at(.{ i, j }), dense.at(.{ i, j }));
+    };
 }

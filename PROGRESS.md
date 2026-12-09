@@ -73,3 +73,21 @@ h.0.attn.c_attn.bias    len 2304
   pytorch   0.4803391396999359  -0.5254325866699219  -0.42926454544067383
 ```
 
+## 2026-12-09
+
+### 1. the tensor type
+
+- tensors are an important part of how data consisting of multiple dimensions is represented. so for example, if anything has 2 dimensions, then that is a matrix. if 1 dimension, then it's a vector. if 0, then it's a regular number.
+- 2 things are very important to visualize this data, and i did it in my vector database as well. one is shape, which is just an array of how many elements there are along each dimension. second is strides, that how much do we need to walk to get down or get right, that means to move one step along a dimension.
+- contiguity is when the address locations of the elements we walk are next to each other, and we don't need to jump many address locations to get to the next element.
+- for example, in matrix multiplication, if we swap the two inner loops, we can make it faster, so we don't need to jump one whole row to access a column value.
+
+```
+C(128,2304) = A(128,768) @ B(768,2304)      452.98 MFLOP
+one gpt-2 attention projection, prefill of 128 tokens
+
+k innermost (slow)   156.93 ms    2.89 GFLOP/s
+j innermost (fast)    12.00 ms   37.76 GFLOP/s
+                                 13x, same answer, same number of multiplies
+```
+
