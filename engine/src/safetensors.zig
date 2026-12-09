@@ -29,7 +29,7 @@ pub const Archive = struct {
         self.file.close(io);
     }
 
-    pub fn tensorF32(self: *const Archive, name: []const u8) ![]align(1) const f32 {
+    pub fn tensorF32(self: *const Archive, name: []const u8) ![]align(1) f32 {
         const info = self.tensors.get(name) orelse return error.NotFound;
         if (info.dtype != .F32) return error.DTypeMismatch;
         const bytes = self.mmap.memory[self.data_start + info.begin ..][0 .. info.end - info.begin];

@@ -43,4 +43,15 @@ pub fn main(init: std.process.Init) !void {
     print("\nh.0.attn.c_attn.bias: len {d}, first3 {d} {d} {d}\n", .{
         bias.len, bias[0], bias[1], bias[2],
     });
+
+    const wte_data = try archive.tensorF32("wte.weight");
+    const wte = try engine.tensors.Tensor.init(wte_data, &.{ 50257, 768 });
+    print("\nwte  rank {d}  shape {any}  strides {any}  numel {d}  contiguous {}\n", .{
+        wte.rank, wte.shape, wte.strides, wte.numel(), wte.isContiguous(),
+    });
+
+    const the = try wte.row(1169); // token 1169 is 'the'
+    print("wte.row(1169) len {d}  first4 {d} {d} {d} {d}\n", .{
+        the.data.len, the.at(.{0}), the.at(.{1}), the.at(.{2}), the.at(.{3}),
+    });
 }
