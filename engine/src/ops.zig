@@ -89,6 +89,22 @@ pub fn layernorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: f32, dst: []f32) T
     return Tensor.init(dst, &.{ T, d });
 }
 
+pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
+    if (!x.isContiguous()) return TensorError.NotContiguous;
+    if (dst.len != x.numel()) return TensorError.ShapeMismatch;
+
+    const sqrt_two_by_pi: f32 = @sqrt(2.0 / std.math.pi);
+    for (x.data, 0..) |v, i| {
+        const inner_term = v + 0.044715 * v * v * v;
+        const temp = sqrt_two_by_pi * inner_term;
+        const tanh = std.math.tanh(temp);
+        const res = 0.5 * v * (1 + tanh);
+        dst[i] = res;
+    }
+
+    return Tensor.init(dst, x.shape[0..x.rank]);
+}
+
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -469,4 +485,83 @@ test "layernorm: rows do not borrow each other's statistics" {
         try std.testing.expectApproxEqAbs(w, dst[c], 1e-6);
         try std.testing.expectApproxEqAbs(w, dst[7 - c], 1e-6);
     }
+}
+
+test "gelu: the stage 12 to 13 transition, bit exact" {
+    // Straight out of ref/trace_output.txt: the first four values of c_fc's
+    // output going in, the first four of stage 13 coming out. No tolerance,
+    // because gelu is elementwise and f32 has one right answer per input.
+    var xbuf = [_]f32{ 0.103917, -2.684440, -3.143158, -2.129766 };
+    var dst: [4]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{4});
+    const y = try gelu(x, &dst);
+
+    try std.testing.expectEqual([4]u64{ 4, 1, 1, 1 }, y.shape);
+    try std.testing.expectEqualSlices(f32, &.{
+        0.0562587976,
+        -0.00927837472,
+        -0.00227223593,
+        -0.0351351015,
+    }, &dst);
+}
+
+test "gelu: it is the tanh form, not the erf form" {
+    // GPT-2's config.json says gelu_new, the tanh approximation, and the
+    // weights were trained against it. The exact erf definition agrees to
+    // three decimals everywhere, so swapping it in produces plausible logits
+    // and subtly wrong text. This is where the two forms differ most.
+    //
+    //   x = -2.6989    tanh  -0.00891476497     <- what GPT-2 wants
+    //                  erf   -0.00938811619     off by 4.7e-4
+    //                  no x^3 term  -0.0358875729
+    var xbuf = [_]f32{-2.6989};
+    var dst: [1]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{1});
+    _ = try gelu(x, &dst);
+
+    try std.testing.expectApproxEqAbs(@as(f32, -0.00891476497), dst[0], 1e-9);
+    // and far enough from the other two that neither could pass this
+    try std.testing.expect(@abs(dst[0] - -0.00938811619) > 4e-4);
+    try std.testing.expect(@abs(dst[0] - -0.0358875729) > 1e-2);
+}
+
+test "gelu: elementwise, so the shape is irrelevant" {
+    // Unlike layernorm, gelu reads no statistics off a row. The same eight
+    // numbers must come out the same whether they are a vector, a matrix or a
+    // rank 4 block, which is why the op needs no rank guard.
+    const vals = [_]f32{ -3, -1, -0.5, 0, 0.5, 1, 3, 2.5 };
+    const shapes = [_][]const u64{ &.{8}, &.{ 2, 4 }, &.{ 4, 2 }, &.{ 2, 2, 2 }, &.{ 1, 2, 2, 2 } };
+
+    var first: [8]f32 = undefined;
+    for (shapes, 0..) |shape, s| {
+        var xbuf = vals;
+        var dst: [8]f32 = undefined;
+        const x = try Tensor.init(&xbuf, shape);
+        _ = try gelu(x, &dst);
+        if (s == 0) first = dst else try std.testing.expectEqualSlices(f32, &first, &dst);
+    }
+
+    // the three values that need no reference: zero is exact, a large
+    // positive passes through, a large negative vanishes.
+    var edge = [_]f32{ 0, 12, -12 };
+    var dst: [3]f32 = undefined;
+    const e = try Tensor.init(&edge, &.{3});
+    _ = try gelu(e, &dst);
+    try std.testing.expectEqual(@as(f32, 0), dst[0]);
+    try std.testing.expectEqual(@as(f32, 12), dst[1]);
+    try std.testing.expectEqual(@as(f32, 0), dst[2]); // -0.0, and -0.0 == 0.0
+}
+
+test "gelu: guards" {
+    var xbuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var dst: [6]f32 = undefined;
+    const x = try Tensor.init(&xbuf, &.{ 2, 3 });
+
+    var too_small: [5]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, gelu(x, &too_small));
+
+    const tr = try x.transpose();
+    try std.testing.expectError(TensorError.NotContiguous, gelu(tr, &dst));
 }
