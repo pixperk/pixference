@@ -84,4 +84,34 @@ pub fn main(init: std.process.Init) !void {
             i, ids[i], r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
         });
     }
+
+    // Block 0's first LayerNorm. Epsilon is 1e-5 for GPT-2, from
+    // config.json's layer_norm_epsilon, so ops.zig never has to know it.
+    const g_info = archive.tensors.get("h.0.ln_1.weight") orelse {
+        print("h.0.ln_1.weight is not in this file\n", .{});
+        std.process.exit(1);
+    };
+    const b_info = archive.tensors.get("h.0.ln_1.bias") orelse {
+        print("h.0.ln_1.bias is not in this file\n", .{});
+        std.process.exit(1);
+    };
+    const ln_1_w = try Tensor.init(try archive.tensorF32("h.0.ln_1.weight"), g_info.shape);
+    const ln_1_b = try Tensor.init(try archive.tensorF32("h.0.ln_1.bias"), b_info.shape);
+
+    const ln_buf = try arena.alloc(f32, ids.len * d);
+    const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, 1e-5, ln_buf) catch |err| {
+        print("layernorm failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    print("\nstage 1, ln_1(x)             shape {any}\n", .{x_ln.shape[0..2]});
+    for (0..x_ln.shape[0]) |i| {
+        const r = try x_ln.row(i);
+        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
+        });
+    }
+    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+        @as(f64, -0.042636), @as(f64, -0.115150), @as(f64, -0.029298), @as(f64, 0.024539),
+    });
 }

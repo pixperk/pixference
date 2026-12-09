@@ -11,6 +11,7 @@ pub const TensorError = error{
     ShapeMismatch,
     Overflow,
     NotAMatrix,
+    NotAVector,
     /// The last stride is not 1, so a row is scattered through memory and
     /// cannot be expressed as a slice. True of a transposed view.
     RowNotContiguous,
@@ -24,12 +25,15 @@ pub const TensorError = error{
 };
 
 pub const Tensor = struct {
-    data: []align(1) f32, //borrows, and points into mmap
+    /// Borrows, and points into the mmap. Const because the mmap is a
+    /// read-only view of a file: a tensor reads, it never writes. Ops write
+    /// into a plain []f32 the caller owns and wrap it on the way out.
+    data: []align(1) const f32,
     shape: [4]u64,
     strides: [4]u64,
     rank: u8,
 
-    pub fn init(data: []align(1) f32, shape: []const u64) TensorError!Tensor {
+    pub fn init(data: []align(1) const f32, shape: []const u64) TensorError!Tensor {
         if (shape.len > 4) return TensorError.TooManyDimensions;
         if (shape.len == 0) return TensorError.ZeroDimensions;
 
@@ -66,7 +70,7 @@ pub const Tensor = struct {
         return self.data[off];
     }
 
-    pub fn ptr(self: Tensor, idx: anytype) *align(1) f32 {
+    pub fn ptr(self: Tensor, idx: anytype) *align(1) const f32 {
         var off: u64 = 0;
         comptime std.debug.assert(idx.len <= 4);
         inline for (idx, 0..) |i, j| {
@@ -140,7 +144,7 @@ pub const Tensor = struct {
 /// That is only honest for memory the test itself owns: a buffer from an
 /// allocator or a stack array really is aligned. The same cast over archive
 /// data would be a lie, and ReleaseSafe would catch it.
-fn aligned(s: []align(1) f32) []const f32 {
+fn aligned(s: []align(1) const f32) []const f32 {
     return @alignCast(s);
 }
 
@@ -241,7 +245,7 @@ test "toContiguous: rank 4 with a degenerate dimension" {
     try std.testing.expectEqualSlices(f32, aligned(t.data), aligned(c.data));
 }
 
-test "at and ptr: read and write one element through the strides" {
+test "at and ptr: reach one element through the strides" {
     // `at` and `ptr` take an `anytype` tuple, which makes them GENERIC. A generic
     // body is only type-checked when something calls it with concrete types, so
     // `_ = &Tensor.at` checks nothing and `zig build` stays green on a broken
@@ -256,9 +260,12 @@ test "at and ptr: read and write one element through the strides" {
     try std.testing.expectEqual(@as(f32, 11), t.at(.{ 2, 3 })); // 2*4 + 3*1
     try std.testing.expectEqual(@as(f32, 0), t.at(.{ 0, 0 }));
 
-    t.ptr(.{ 1, 1 }).* = 777;
-    try std.testing.expectEqual(@as(f32, 777), t.at(.{ 1, 1 }));
-    try std.testing.expectEqual(@as(f32, 777), buf[5]); // and it really wrote to the buffer
+    // ptr does the same arithmetic as at but hands back the address, so it
+    // has to land on the exact element in the caller's own buffer.
+    try std.testing.expectEqual(&buf[5], t.ptr(.{ 1, 1 })); // 1*4 + 1*1
+    try std.testing.expectEqual(&buf[0], t.ptr(.{ 0, 0 }));
+    try std.testing.expectEqual(&buf[11], t.ptr(.{ 2, 3 }));
+    try std.testing.expectEqual(@as(f32, 5), t.ptr(.{ 1, 1 }).*);
 }
 
 test "at: works at every rank" {

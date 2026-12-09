@@ -44,6 +44,51 @@ pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError
     return Tensor.init(dst, &.{ ids.len, d });
 }
 
+pub fn layernorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: f32, dst: []f32) TensorError!Tensor {
+    if (x.rank != 2) return TensorError.NotAMatrix;
+    if (gamma.rank != 1 or beta.rank != 1) return TensorError.NotAVector;
+    if (!x.isContiguous()) return TensorError.NotContiguous;
+
+    const T = x.shape[0];
+    const d = x.shape[1];
+
+    if (gamma.shape[0] != d or beta.shape[0] != d) return TensorError.ShapeMismatch;
+    if (dst.len != T * d) return TensorError.ShapeMismatch;
+
+    const dn: f64 = @floatFromInt(d);
+
+    for (0..T) |i| {
+        const r = try x.row(i);
+
+        var sum: f64 = 0;
+        for (0..d) |c| {
+            sum += r.data[c];
+        }
+        const mu: f32 = @floatCast(sum / dn);
+
+        sum = 0;
+        for (0..d) |c| {
+            const dev = r.data[c] - mu;
+            sum += dev * dev;
+        }
+
+        // biased: divided by d, not d - 1
+        // Biased: divided by d, not d - 1. The unbiased estimator gives
+        // -0.042610552 where pytorch gives -0.042635925, which misses the
+        // 1e-4 tolerance.
+        const vari = sum / dn;
+
+        const inv: f32 = @floatCast(1 / @sqrt(vari + eps));
+
+        const base = i * d;
+        for (0..d) |c| {
+            dst[base + c] = (r.data[c] - mu) * inv * gamma.data[c] + beta.data[c];
+        }
+    }
+
+    return Tensor.init(dst, &.{ T, d });
+}
+
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -258,12 +303,12 @@ test "embed: the position index is the position, not the token" {
     // The same token at two positions must come out differently, and two
     // different tokens at the same position must differ by the token only.
     // Swapping `id` and `i` in the two row() calls passes the test above.
-    var wte_buf = [_]f32{ 1, 2, 3, 4 };      // (4,1)
-    var wpe_buf = [_]f32{ 10, 20, 30, 40 };  // (4,1)
+    var wte_buf = [_]f32{ 1, 2, 3, 4 }; // (4,1)
+    var wpe_buf = [_]f32{ 10, 20, 30, 40 }; // (4,1)
     const wte = try Tensor.init(&wte_buf, &.{ 4, 1 });
     const wpe = try Tensor.init(&wpe_buf, &.{ 4, 1 });
 
-    const same_twice = [_]u64{ 1, 1 };       // token 1 at positions 0 and 1
+    const same_twice = [_]u64{ 1, 1 }; // token 1 at positions 0 and 1
     var dst: [2]f32 = undefined;
     _ = try embed(wte, wpe, &same_twice, &dst);
     // wte[1]=2, so 2+10 and 2+20
@@ -294,4 +339,134 @@ test "embed: guards, including the two row() gives for free" {
     const too_long = [_]u64{ 0, 1, 2 };
     var nine: [9]f32 = undefined;
     try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &too_long, &nine));
+}
+
+test "layernorm: hand checkable, and each row stands alone" {
+    // Row 1 is row 0 times ten. LayerNorm removes the mean and divides by the
+    // spread, so scaling a row changes nothing: both rows must come out the
+    // same. A global mean over all eight values would be 13.75 and neither
+    // row would land near these numbers.
+    //
+    //   row 0 = [1,2,3,4]  mu = 2.5  var = 1.25  1/sqrt(1.25+1e-5) = 0.894423
+    //   (1 - 2.5) * 0.894423 = -1.341635
+    var xbuf = [_]f32{ 1, 2, 3, 4, 10, 20, 30, 40 };
+    var gbuf = [_]f32{ 1, 1, 1, 1 };
+    var bbuf = [_]f32{ 0, 0, 0, 0 };
+    var dst: [8]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 2, 4 });
+    const g = try Tensor.init(&gbuf, &.{4});
+    const b = try Tensor.init(&bbuf, &.{4});
+    const y = try layernorm(x, g, b, 1e-5, &dst);
+
+    try std.testing.expectEqual([4]u64{ 2, 4, 1, 1 }, y.shape);
+
+    const want = [_]f32{ -1.34163547, -0.447211802, 0.447211802, 1.34163547 };
+    for (want, 0..) |w, c| {
+        try std.testing.expectApproxEqAbs(w, dst[c], 1e-6);
+        // Row 1 differs slightly because eps weighs more against a variance of
+        // 1.25 than against one of 125, so it needs a looser bound.
+        try std.testing.expectApproxEqAbs(w, dst[4 + c], 1e-5);
+    }
+}
+
+test "layernorm: the normalised row has mean 0 and variance 1" {
+    // The property that makes it a norm, checked on data with no round numbers
+    // in it. With gamma = 1 and beta = 0 the output row must be centred and
+    // unit variance, whatever went in.
+    var xbuf = [_]f32{ -3.5, 0.25, 11, 0.0, -0.125, 7.75 };
+    var gbuf = [_]f32{ 1, 1, 1, 1, 1, 1 };
+    var bbuf = [_]f32{ 0, 0, 0, 0, 0, 0 };
+    var dst: [6]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 1, 6 });
+    const g = try Tensor.init(&gbuf, &.{6});
+    const b = try Tensor.init(&bbuf, &.{6});
+    _ = try layernorm(x, g, b, 0, &dst);
+
+    var mean: f64 = 0;
+    for (dst) |v| mean += v;
+    mean /= 6;
+
+    var vari: f64 = 0;
+    for (dst) |v| vari += (v - mean) * (v - mean);
+    vari /= 6;
+
+    try std.testing.expectApproxEqAbs(@as(f64, 0), mean, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), vari, 1e-6);
+}
+
+test "layernorm: gamma scales and beta shifts, per column" {
+    // gamma and beta are indexed by column, not by row, so a wrong index here
+    // would still produce plausible looking numbers. Negative and fractional
+    // values catch a swapped multiply and add.
+    var xbuf = [_]f32{ 1, 2, 3, 4 };
+    var gbuf = [_]f32{ 2, -1, 0.5, 3 };
+    var bbuf = [_]f32{ 1, 0, -2, 0.25 };
+    var dst: [4]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 1, 4 });
+    const g = try Tensor.init(&gbuf, &.{4});
+    const b = try Tensor.init(&bbuf, &.{4});
+    _ = try layernorm(x, g, b, 1e-5, &dst);
+
+    const want = [_]f32{ -1.68327081, 0.447211802, -1.77639413, 4.27490616 };
+    for (want, 0..) |w, c| {
+        try std.testing.expectApproxEqAbs(w, dst[c], 1e-6);
+    }
+}
+
+test "layernorm: guards" {
+    var xbuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var gbuf = [_]f32{ 1, 1, 1 };
+    var bbuf = [_]f32{ 0, 0, 0 };
+    var dst: [6]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 2, 3 });
+    const g = try Tensor.init(&gbuf, &.{3});
+    const b = try Tensor.init(&bbuf, &.{3});
+
+    const x3 = try Tensor.init(&xbuf, &.{ 1, 2, 3 });
+    try std.testing.expectError(TensorError.NotAMatrix, layernorm(x3, g, b, 1e-5, &dst));
+
+    const g2d = try Tensor.init(&gbuf, &.{ 3, 1 });
+    try std.testing.expectError(TensorError.NotAVector, layernorm(x, g2d, b, 1e-5, &dst));
+    try std.testing.expectError(TensorError.NotAVector, layernorm(x, g, g2d, 1e-5, &dst));
+
+    var short = [_]f32{ 1, 1 };
+    const g_short = try Tensor.init(&short, &.{2});
+    try std.testing.expectError(TensorError.ShapeMismatch, layernorm(x, g_short, b, 1e-5, &dst));
+
+    var too_small: [3]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, layernorm(x, g, b, 1e-5, &too_small));
+
+    // A transposed view: the last stride is not 1, so walking data flat would
+    // read the wrong elements.
+    const tr = try x.transpose();
+    var six: [6]f32 = undefined;
+    const g2 = try Tensor.init(&short, &.{2});
+    const b2 = try Tensor.init(&short, &.{2});
+    try std.testing.expectError(TensorError.NotContiguous, layernorm(tr, g2, b2, 1e-5, &six));
+}
+
+test "layernorm: rows do not borrow each other's statistics" {
+    // The test above uses rows that are scalar multiples of each other, so it
+    // cannot see a kernel that reads row 0 every iteration. These two rows
+    // share a mean and a variance but not an order, so row 1 must come out
+    // reversed, not repeated.
+    var xbuf = [_]f32{ 1, 2, 3, 4, 4, 3, 2, 1 };
+    var gbuf = [_]f32{ 1, 1, 1, 1 };
+    var bbuf = [_]f32{ 0, 0, 0, 0 };
+    var dst: [8]f32 = undefined;
+
+    const x = try Tensor.init(&xbuf, &.{ 2, 4 });
+    const g = try Tensor.init(&gbuf, &.{4});
+    const b = try Tensor.init(&bbuf, &.{4});
+    _ = try layernorm(x, g, b, 1e-5, &dst);
+
+    const want = [_]f32{ -1.34163547, -0.447211802, 0.447211802, 1.34163547 };
+    for (want, 0..) |w, c| {
+        try std.testing.expectApproxEqAbs(w, dst[c], 1e-6);
+        try std.testing.expectApproxEqAbs(w, dst[7 - c], 1e-6);
+    }
 }

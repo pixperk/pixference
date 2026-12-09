@@ -96,7 +96,7 @@ j innermost (fast)    12.00 ms   37.76 GFLOP/s
 panic: free of        [addr: 109d8c010, len: 48, align: 1]
    mismatches allocation of [addr: 109d8c010, len: 48, align: 4]
 ```
-- something i found surprising: the build does not check generic functions until they are called.
+- something i found surprising: the build does not check generic functions until they are called. i was previously wrong that it is a generic thing. nothing unreferenced compiles, it is not analyzed by zig.
 - before doing the forward pass operations, i thought why not first implement simd into matrix multiplication, but i checked it against the assembly and it was already simd-ed. it's because llvm does the magic. it already vectorized my loop and did the operation element wise parallelly. so yeah, i don't need to simd again. and the other things i'll be doing later, which is multi-threading, cache blocking and quantization.
 
 ```
@@ -114,3 +114,7 @@ hand written @Vector(8, f32) against it, same shape, two runs:
 
 - llvm vectorized it because of the inner loop i chose. every iteration is independent there, and hence the vectorization.
 
+### 2. layernorm
+
+- every row is normalized using its own elements. so what if i had made the typo in the layernorm function and written x.row(0) instead of x.row(i)? the bug which should have come was not there, because the mean and variance of the data were structured so that they produce the same output.
+- so there's a learning that while testing you shouldn't use symmetrical data, as bugs can hide.
