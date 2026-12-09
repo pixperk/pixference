@@ -90,4 +90,27 @@ k innermost (slow)   156.93 ms    2.89 GFLOP/s
 j innermost (fast)    12.00 ms   37.76 GFLOP/s
                                  13x, same answer, same number of multiplies
 ```
+- the tensor doesn't allocate a buffer in toContiguous. when it allocates it's the normal align 4, but tensor data is an `[]align(1) f32` block. so when this allocated block is stored in the tensor struct, it loses the information that it was normally aligned, and assumes it was align 1. so when we try to free it, it panics, because the allocator's record says normally aligned but the type we handed back says align 1.
+
+```
+panic: free of        [addr: 109d8c010, len: 48, align: 1]
+   mismatches allocation of [addr: 109d8c010, len: 48, align: 4]
+```
+- something i found surprising: the build does not check generic functions until they are called.
+- before doing the forward pass operations, i thought why not first implement simd into matrix multiplication, but i checked it against the assembly and it was already simd-ed. it's because llvm does the magic. it already vectorized my loop and did the operation element wise parallelly. so yeah, i don't need to simd again. and the other things i'll be doing later, which is multi-threading, cache blocking and quantization.
+
+```
+the inner loop, compiled ReleaseFast for aarch64
+
+5 x fmul.4s        4-wide f32 multiply
+5 x fadd.4s        4-wide f32 add
+0 x scalar f32 fma
+
+hand written @Vector(8, f32) against it, same shape, two runs:
+  plain loops           13.50 ms / 12.19 ms
+  hand @Vector          12.27 ms / 12.43 ms
+  they swap places. noise, not a difference.
+```
+
+- llvm vectorized it because of the inner loop i chose. every iteration is independent there, and hence the vectorization.
 

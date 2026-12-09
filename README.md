@@ -55,7 +55,12 @@ Those last two lines are the point. PyTorch reads the same bytes as `0.480339139
 
 ## benchmarks
 
-M5 Pro, single core, no SIMD, no blocking. `zig build bench`.
+M5 Pro, single core, no blocking, no hand written SIMD. `zig build bench`.
+
+The inner loop is nonetheless 4-wide NEON: LLVM auto-vectorizes it, because every
+iteration is independent. The assembly has five `fmul.4s`, five `fadd.4s` and zero
+scalar float operations, and a hand written `@Vector(8, f32)` version measures the
+same within noise.
 
 ```
 matmul, naive, single threaded, no simd
