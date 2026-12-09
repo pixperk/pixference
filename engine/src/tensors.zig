@@ -1,15 +1,31 @@
 const std = @import("std");
 const Io = std.Io;
 
+/// `Overflow` is in here because the shape product is computed with
+/// `std.math.mul`. Zig error tags are global, so std's `error.Overflow` is
+/// this same value and coerces into the set.
+pub const TensorError = error{
+    TooManyDimensions,
+    ZeroDimensions,
+    /// A buffer length disagrees with the product of the shape.
+    ShapeMismatch,
+    Overflow,
+    NotAMatrix,
+    /// The last stride is not 1, so a row is scattered through memory and
+    /// cannot be expressed as a slice. True of a transposed view.
+    RowNotContiguous,
+    IndexOutOfRange,
+};
+
 pub const Tensor = struct {
     data: []align(1) f32, //borrows, and points into mmap
     shape: [4]u64,
     strides: [4]u64,
     rank: u8,
 
-    pub fn init(data: []align(1) f32, shape: []const u64) !Tensor {
-        if (shape.len > 4) return error.TooManyDimensions;
-        if (shape.len == 0) return error.ZeroDimensions;
+    pub fn init(data: []align(1) f32, shape: []const u64) TensorError!Tensor {
+        if (shape.len > 4) return TensorError.TooManyDimensions;
+        if (shape.len == 0) return TensorError.ZeroDimensions;
 
         const rank = shape.len;
         var n: u64 = 1;
@@ -25,7 +41,7 @@ pub const Tensor = struct {
 
         @memcpy(dims[0..rank], shape);
 
-        if (data.len != n) return error.ShapeMismatch;
+        if (data.len != n) return TensorError.ShapeMismatch;
         return Tensor{
             .data = data,
             .shape = dims,
@@ -72,8 +88,8 @@ pub const Tensor = struct {
         return self.shape[0] * self.shape[1] * self.shape[2] * self.shape[3];
     }
 
-    pub fn toContiguous(self: Tensor, dst: []f32) !Tensor {
-        if (dst.len != self.numel()) return error.ShapeMismatch;
+    pub fn toContiguous(self: Tensor, dst: []f32) TensorError!Tensor {
+        if (dst.len != self.numel()) return TensorError.ShapeMismatch;
 
         var dest: usize = 0;
         for (0..self.shape[0]) |a0| {
@@ -91,12 +107,20 @@ pub const Tensor = struct {
         return try Tensor.init(dst, self.shape[0..self.rank]);
     }
 
-    pub fn transpose(self: Tensor) !Tensor {
-        if (self.rank != 2) return error.NotAMatrix;
+    pub fn transpose(self: Tensor) TensorError!Tensor {
+        if (self.rank != 2) return TensorError.NotAMatrix;
         var result = self;
         std.mem.swap(u64, &result.shape[0], &result.shape[1]);
         std.mem.swap(u64, &result.strides[0], &result.strides[1]);
         return result;
+    }
+
+    pub fn row(self: Tensor, i: u64) TensorError!Tensor {
+        if (self.rank != 2) return TensorError.NotAMatrix;
+        if (self.strides[1] != 1) return TensorError.RowNotContiguous;
+        if (i >= self.shape[0]) return TensorError.IndexOutOfRange;
+        const data = self.data[i * self.strides[0] ..][0..self.shape[1]];
+        return try Tensor.init(data, &.{self.shape[1]});
     }
 };
 
