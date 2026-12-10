@@ -114,4 +114,39 @@ pub fn main(init: std.process.Init) !void {
     print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
         @as(f64, -0.042636), @as(f64, -0.115150), @as(f64, -0.029298), @as(f64, 0.024539),
     });
+
+    const qkv_weight_info = archive.tensors.get("h.0.attn.c_attn.weight") orelse {
+        print("h.0.attn.c_attn.weight is not in this file\n", .{});
+        std.process.exit(1);
+    };
+
+    const qkv_bias_info = archive.tensors.get("h.0.attn.c_attn.bias") orelse {
+        print("h.0.attn.c_attn.bias is not in this file\n", .{});
+        std.process.exit(1);
+    };
+
+    const c_attn_w = try Tensor.init(try archive.tensorF32("h.0.attn.c_attn.weight"), qkv_weight_info.shape);
+    const c_attn_b = try Tensor.init(try archive.tensorF32("h.0.attn.c_attn.bias"), qkv_bias_info.shape);
+
+    const qkv_buf = try arena.alloc(f32, ids.len * c_attn_w.shape[1]);
+    const res = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
+        print("matmul failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    engine.ops.addBias(c_attn_b, qkv_buf) catch |err| {
+        print("addBias failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    print("\nstage 2, c_attn -> qkv       shape {any}\n", .{res.shape[0..2]});
+    for (0..res.shape[0]) |i| {
+        const r = try res.row(i);
+        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
+        });
+    }
+    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+        @as(f64, 0.355993), @as(f64, -0.143703), @as(f64, -0.228663), @as(f64, -0.914539),
+    });
 }
