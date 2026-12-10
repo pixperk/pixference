@@ -232,6 +232,54 @@ pub fn scores(qkv: Tensor, n_heads: u64, dst: []f32) TensorError!Tensor {
     return Tensor.init(dst, &.{ n_heads, T, T });
 }
 
+// sum_t2 probs[h][t][t2] * v[t2], per head. the heads merge by where they write
+//
+// three layouts in one loop: probs (n_heads,T,T), qkv (T,3d), dst (T,d)
+//
+//   v    t2*row + 2*d + h*hd        v is the third third, hence 2*d
+//   w    h*T*T + t*T + t2           one scalar, the same read as scores wrote
+//   out  t*d + h*hd                 head h owns columns 64h..64h+63 of row t
+//
+// dst is (T,d) because the residual is d wide and stage 10 adds this into it.
+// so n_heads*hd must equal d, and the h axis vanishes into the write offset
+// t2 stops at t: the masked weights are exactly 0, so this halves the work
+pub fn attnOut(probs: Tensor, qkv: Tensor, dst: []f32) TensorError!Tensor {
+    if (qkv.rank != 2) return TensorError.NotAMatrix;
+    if (!qkv.isContiguous() or !probs.isContiguous()) return TensorError.NotContiguous;
+    if (probs.rank != 3) return TensorError.ShapeMismatch;
+    if (probs.shape[1] != probs.shape[2]) return TensorError.ShapeMismatch;
+    if (probs.shape[1] != qkv.shape[0]) return TensorError.ShapeMismatch;
+    const n_heads = probs.shape[0];
+    const row = qkv.shape[1];
+    if (row % 3 != 0) return TensorError.ShapeMismatch;
+    const T = qkv.shape[0];
+    const d = row / 3;
+    if (d % n_heads != 0) return TensorError.ShapeMismatch;
+    const hd = d / n_heads;
+    if (dst.len != T * d) return TensorError.ShapeMismatch;
+
+    // += below, so every slot needs a zero to start from
+    @memset(dst, 0);
+    for (0..n_heads) |h| {
+        for (0..T) |t| {
+            // where head h's 64 numbers land inside token t's 768-wide row
+            const out_base = t * d + h * hd;
+            // t+1, not T: past t the weight is 0, so there is nothing to add
+            for (0..t + 1) |t2| {
+                const w = probs.data[h * T * T + t * T + t2];
+                // the askee's value: 2*d walks past both q and k
+                const v_base = t2 * row + 2 * d + h * hd;
+                // dst[contiguous] += scalar * v[contiguous], so llvm vectorises it
+                for (0..hd) |i| {
+                    dst[out_base + i] += w * qkv.data[v_base + i];
+                }
+            }
+        }
+    }
+
+    return Tensor.init(dst, &.{ T, d });
+}
+
 // -------------------------------------------------------------------------
 // tests
 // -------------------------------------------------------------------------
@@ -359,6 +407,120 @@ test "scores: guards" {
     try std.testing.expectError(TensorError.NotAMatrix, scores(vec, 1, &dst));
     const tr = try qkv.transpose();
     try std.testing.expectError(TensorError.NotContiguous, scores(tr, 1, &dst));
+}
+
+test "attnOut: agrees with torch, and row 1 needs two terms" {
+    // qkv is 1..36 as (3, 12), so the v rows are [9,10,11,12], [21,22,23,24]
+    // and [33,34,35,36]. Head 0 takes the first two of each, head 1 the last
+    // two. Row 0 has a single term and would pass even with `=` for `+=`, so
+    // rows 1 and 2 are the ones that matter here.
+    var qbuf: [36]f32 = undefined;
+    for (&qbuf, 1..) |*p, i| p.* = @floatFromInt(i);
+    const qkv = try Tensor.init(&qbuf, &.{ 3, 12 });
+
+    var pbuf = [_]f32{
+        1, 0,    0, // head 0
+        0.25, 0.75, 0,
+        0.5,  0.2,  0.3,
+        1, 0,    0, // head 1
+        0.6,  0.4,  0,
+        0.1,  0.1,  0.8,
+    };
+    const probs = try Tensor.init(&pbuf, &.{ 2, 3, 3 });
+
+    var dst: [12]f32 = undefined;
+    const y = try attnOut(probs, qkv, &dst);
+    try std.testing.expectEqual([4]u64{ 3, 4, 1, 1 }, y.shape);
+
+    // row 1 head 0:  0.25*[9,10] + 0.75*[21,22]  = [18, 19]
+    // row 2 head 1:  0.1*[11,12] + 0.1*[23,24] + 0.8*[35,36] = [31.4, 32.4]
+    const want = [12]f32{
+        9,    10,   11,   12,
+        18,   19,   15.8, 16.8,
+        18.6, 19.6, 31.4, 32.4,
+    };
+    for (want, dst) |w, got| try std.testing.expectApproxEqRel(w, got, 1e-6);
+}
+
+test "attnOut: v is the third third, not the first or the second" {
+    // One head, T=1, so the weight is 1.0 and the output is whatever vector
+    // the kernel decided to read. q, k and v are given disjoint values, so a
+    // base of h*hd reads q, +d reads k, and only +2*d reads v.
+    var qbuf = [_]f32{ 1, 1, 2, 2, 3, 3 }; // q=[1,1] k=[2,2] v=[3,3]
+    const qkv = try Tensor.init(&qbuf, &.{ 1, 6 });
+    var pbuf = [_]f32{1};
+    const probs = try Tensor.init(&pbuf, &.{ 1, 1, 1 });
+
+    var dst: [2]f32 = undefined;
+    _ = try attnOut(probs, qkv, &dst);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 3 }, &dst);
+}
+
+test "attnOut: each head writes its own slice of the row, nothing else" {
+    // The merge is the write offset and nothing more. Head 0's weights are
+    // all zero and head 1's are 1.0, so the first hd columns of every output
+    // row must stay 0 and the last hd must equal head 1's v stripe.
+    var qbuf: [24]f32 = undefined; // T=2, row=12, two heads of 2
+    for (&qbuf, 1..) |*p, i| p.* = @floatFromInt(i);
+    const qkv = try Tensor.init(&qbuf, &.{ 2, 12 });
+
+    var pbuf = [_]f32{
+        0, 0, 0, 0, // head 0: no weight anywhere
+        1, 0, 0, 1, // head 1: each token on itself
+    };
+    const probs = try Tensor.init(&pbuf, &.{ 2, 2, 2 });
+
+    var dst: [8]f32 = undefined;
+    _ = try attnOut(probs, qkv, &dst);
+
+    // v of token 0 is qbuf[8..12] = [9,10,11,12], head 1's half is [11,12]
+    // v of token 1 is qbuf[20..24] = [21,22,23,24], head 1's half is [23,24]
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 11, 12, 0, 0, 23, 24 }, &dst);
+}
+
+test "attnOut: dst is zeroed, so calling twice gives the same answer" {
+    // It accumulates with +=, so a missing @memset would double everything on
+    // the second call. Same hazard matmul has.
+    var qbuf: [12]f32 = undefined;
+    for (&qbuf, 1..) |*p, i| p.* = @floatFromInt(i);
+    const qkv = try Tensor.init(&qbuf, &.{ 1, 12 });
+    var pbuf = [_]f32{1};
+    const probs = try Tensor.init(&pbuf, &.{ 1, 1, 1 });
+
+    var dst: [4]f32 = undefined;
+    _ = try attnOut(probs, qkv, &dst);
+    _ = try attnOut(probs, qkv, &dst);
+    try std.testing.expectEqualSlices(f32, &.{ 9, 10, 11, 12 }, &dst);
+}
+
+test "attnOut: guards" {
+    var qbuf: [36]f32 = undefined;
+    for (&qbuf, 1..) |*p, i| p.* = @floatFromInt(i);
+    const qkv = try Tensor.init(&qbuf, &.{ 3, 12 });
+    var pbuf: [18]f32 = @splat(0);
+    const probs = try Tensor.init(&pbuf, &.{ 2, 3, 3 });
+    var dst: [12]f32 = undefined;
+
+    const flat = try Tensor.init(&pbuf, &.{ 2, 9 });
+    try std.testing.expectError(TensorError.ShapeMismatch, attnOut(flat, qkv, &dst));
+
+    // the two score axes have to match: every asker scores every askee
+    const oblong = try Tensor.init(&pbuf, &.{ 1, 2, 9 });
+    try std.testing.expectError(TensorError.ShapeMismatch, attnOut(oblong, qkv, &dst));
+
+    // probs says T=3 but a qkv of 2 rows says T=2
+    var short: [24]f32 = @splat(0);
+    const two_rows = try Tensor.init(&short, &.{ 2, 12 });
+    try std.testing.expectError(TensorError.ShapeMismatch, attnOut(probs, two_rows, &dst));
+
+    // dst has to hold T * d
+    var tiny: [4]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, attnOut(probs, qkv, &tiny));
+
+    const vec = try Tensor.init(&qbuf, &.{36});
+    try std.testing.expectError(TensorError.NotAMatrix, attnOut(probs, vec, &dst));
+    const tr = try qkv.transpose();
+    try std.testing.expectError(TensorError.NotContiguous, attnOut(probs, tr, &dst));
 }
 
 test "embed: one row per token, hand checkable" {
