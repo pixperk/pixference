@@ -127,3 +127,71 @@ unbiased  (n-1)   -0.042610552     misses, the tolerance is 1e-4
 ```
 - i had tensorf32 return a const slice, because most of the time its data would be read.
 - these tensor operations are categorized in 3 categories. one is a normal matrix, where you have rank 2, so column and row. second is that the whole data is treated as one row, like in gelu. and then in layernorm and softmax, we actually normalize it based on the last dimension, and all the data is divided into runs based on that dimension.
+
+## 2026-12-10
+
+### 1. attention scores
+
+- to calculate actual attention, it is q into k, divided by the square root of the dimension of q or k, which is d divided by the number of heads.
+- and how it is made: qkv is one full matrix, we need to cut it into 3 parts. so that's our d, which is row by 3.
+
+$$\text{scores} = \frac{q\,k^\top}{\sqrt{d_h}}, \qquad d_h = \frac{d}{n_\text{heads}}$$
+
+```
+qkv (T, 3d). one token's row, gpt-2: d = 768, hd = 64, row = 2304
+
+  [ q: h0 h1 .. h11 ][ k: h0 .. h11 ][ v: h0 .. h11 ]
+  0               768              1536            2304
+```
+- each head runs into all of these 3 parts, q, k and v. so we calculate it by d divided by the number of heads that we want.
+- for q base, we calculate it by the index of the current token and then the head which is currently present. similarly the k base, but we skip a d.
+
+```
+q    t*row + h*hd              t = asker
+k    t2*row + d + h*hd         t2 = askee
+out  h*T*T + t*T + t2
+```
+- the output is one per head, per asking token, per asked token.
+
+```
+dst (n_heads, T, T): 12 tables of 3x3, 108 floats
+
+flat    0  1  2 | 3  4  5 | 6  7  8 || 9 10 11 | 12 13 14
+h       0  0  0 | 0  0  0 | 0  0  0 || 1  1  1 |  1  1  1
+t       0  0  0 | 1  1  1 | 2  2  2 || 0  0  0 |  1  1  1
+t2      0  1  2 | 0  1  2 | 0  1  2 || 0  1  2 |  0  1  2
+```
+
+```
+head 0, 'the cat sat'
+
+stage 5 and 6, masked                 stage 7, after softmax
+ -0.618140      -inf      -inf         1.0000  0.0000  0.0000
+  1.165057  0.166731      -inf         0.7307  0.2693  0.0000
+  0.724966 -0.508540  0.507681         0.4771  0.1390  0.3839
+```
+
+```
+head 0, token 2's row
+
+without /sqrt(64)    0.8504  0.0000  0.1495
+with    /sqrt(64)    0.4771  0.1390  0.3839
+```
+
+```
+token 'sat', how each head splits its attention
+
+  head     the      cat      sat
+    0    0.4771  0.1390  0.3839
+    1    0.0002  0.0098  0.9900
+    2    0.7822  0.0985  0.1193
+    3    0.0212  0.0182  0.9606
+    4    0.0625  0.0761  0.8614
+    5    0.0211  0.0012  0.9777
+    6    0.4894  0.3435  0.1671
+    7    0.5533  0.3710  0.0757
+    8    0.6217  0.2570  0.1214
+    9    0.6596  0.2696  0.0709
+   10    0.5885  0.1114  0.3001
+   11    0.6719  0.1293  0.1988
+```
