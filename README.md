@@ -6,14 +6,18 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-Weights load and tensors work. The forward pass does not exist yet.
+GPT-2 runs end to end. Twelve blocks, ten hand written kernels, no dependencies, and the logits agree with PyTorch to 7e-6.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
 tensor type          shape, strides, views, transpose, materialise
-matmul               naive, single threaded, 37 GFLOP/s
-forward pass         not started
+kernels              embed, matmul, matmulT, layernorm, softmax,
+                     addBias, gelu, addInto, scores, attnOut
+forward pass         all 12 blocks, checked stage by stage against PyTorch
+generation           one token per run. the loop is next
 ```
+
+The whole model is those ten functions. Nothing else computes anything.
 
 ## run it
 
@@ -26,10 +30,23 @@ cd ref && ./.venv/bin/python -I peek.py
 export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/*/model.safetensors | head -1)
 
 cd engine
-zig build && ./zig-out/bin/engine $PIX_WEIGHTS
-zig build test     # 38 tests
+zig build && ./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
+zig build test     # 82 tests
 zig build bench    # always ReleaseFast
 ```
+
+There is no tokenizer yet, so token ids go in on the command line. `ref/tok.py`
+converts both ways, and `ref/predict.sh` wires the two together:
+
+```sh
+./ref/predict.sh "the cat sat" "Once upon a" "def fibonacci(n):"
+
+  the cat sat                    ->  ' on'
+  Once upon a                    ->  ' time'
+  def fibonacci(n):              ->  '\n'
+```
+
+Python only tokenizes there. Every float is computed in Zig.
 
 The expected numbers come from `ref/`:
 
@@ -39,7 +56,30 @@ cd ref
 ./.venv/bin/python -I trace.py > trace_output.txt   # every forward-pass intermediate
 ```
 
-Output:
+The binary prints every stage of block 0, then one line per block, then the
+logits. The tail is the part that matters:
+
+```
+17. logits = x @ wte^T     shape { 3, 50257 }
+  pos  0                 -33.102116   -31.863806   -35.059975   -34.732559
+  pytorch row 0          -33.102116   -31.863813   -35.059978   -34.732552
+
+top 5 after the prompt
+  id    319   logit   -90.1340   pytorch id    319  ok
+  id    287   logit   -90.8047   pytorch id    287  ok
+  id    866   logit   -91.3166   pytorch id    866  ok
+  id    612   logit   -91.7003   pytorch id    612  ok
+  id    510   logit   -91.9176   pytorch id    510  ok
+  greedy pick -> id 319
+```
+
+Worst column there is 7e-6, after 194 dependent floating point operations. It
+will never be bit exact and it should not be: `matmulT` sums a 768 term dot
+product in order, PyTorch sums it blocked and vectorized, so the rounding
+differs. For scale, `ref/trace.py` is itself 1.1e-4 away from HuggingFace, so
+the engine sits well inside the noise of its own answer key.
+
+It still prints the loader's day one diagnostics above all that:
 
 ```
 file size: 548105171
@@ -48,10 +88,12 @@ the data buffer size : 548090880
 tensors: 160
               wte.weight  F32 shape { 50257, 768 } bytes [287209472, 441598976) at file offset 287223763
 h.0.attn.c_attn.bias: len 2304, first3 0.48033914 -0.5254326 -0.42926455
-wte.row(1169) len 768  first4 -0.051217552 -0.09815925 0.07473172 0.040497042
 ```
 
-Those last two lines are the point. PyTorch reads the same bytes as `0.4803391396999359, ...` and `-0.0512175523, ...`. They differ on screen only because an f32 holds about seven significant digits and PyTorch widens each one to f64 to print it. The bit patterns are identical.
+That last line is worth keeping. PyTorch reads the same bytes as
+`0.4803391396999359, ...`. It differs on screen only because an f32 holds about
+seven significant digits and PyTorch widens each one to f64 to print it. The bit
+patterns are identical.
 
 ## benchmarks
 
@@ -85,29 +127,40 @@ read into the heap          58.464 ms
 
 ## decisions
 
-**mmap, not read.** Two separate wins. It defers, so setup is 0.045 ms instead of 58 ms. And it never copies: `read` moves 548 MB out of the page cache into the heap, while mmap maps the same physical pages. Even touching every page yourself is 2.6x faster than reading. The cost is that I/O scheduling now belongs to the kernel, and a page fault can land mid-matmul. Prefaulting deliberately costs 22.6 ms and buys a guarantee.
+**mmap, not read.** Setup is 0.045 ms instead of 58 ms, and nothing is copied: the mapping points at the same physical pages the page cache already holds. The cost is that a page fault can now land mid matmul.
 
-**`[]align(1) f32`, not `[]f32`.** GPT-2's safetensors header is not padded, so the data buffer starts at byte 14291, and `14291 % 4 == 3`. No f32 in that file sits on a 4-byte boundary. The type promises nothing about alignment rather than promising four and lying. Claiming otherwise panics in ReleaseSafe and is undefined in ReleaseFast. Costs 0% on scalar loads and about 10% on vector loads, measured.
+**`[]align(1) f32`, not `[]f32`.** The data buffer starts at byte 14291, and `14291 % 4 == 3`, so not one f32 in the file sits on a 4 byte boundary. Claiming otherwise panics in ReleaseSafe. Costs about 10% on vector loads, measured.
 
-**Strides in elements, not bytes.** PyTorch and candle use elements, numpy and ggml use bytes. Elements, because PyTorch is the reference implementation: `wte.stride()` prints `(768, 1)` on both sides and the numbers can be compared directly at 1am. The cost is one multiply the compiler folds into the addressing mode anyway.
+**Strides in elements, not bytes.** PyTorch and candle use elements, numpy and ggml use bytes. Elements, because `wte.stride()` then prints `(768, 1)` on both sides and the numbers can be compared directly at 1am.
 
-**A fixed `[4]` for shape and strides, not a slice.** Following ggml's `GGML_MAX_DIMS = 4`. No allocation, so a `Tensor` is a plain value you can copy, return and put on the stack. Absent dimensions are stored as 1, which makes `numel()` one multiply and lets a generic walk be four unconditional loops instead of an odometer.
+**A fixed `[4]` for shape and strides.** Following ggml's `GGML_MAX_DIMS`. No allocation, so a `Tensor` is a plain value you can copy and return. Absent dimensions are stored as 1, which makes `numel()` one multiply.
 
-**A tensor owns nothing.** It is a view: data, shape, strides, rank. Not one function in `tensors.zig` touches an allocator, and there is no `deinit`. Whoever allocated the memory frees it, which is the archive for weights and the caller for everything else. Functions that produce data take a destination buffer, the way ggml kernels do.
+**A tensor owns nothing.** It is a view, and not one function in `tensors.zig` touches an allocator. Whoever allocated the memory frees it, and kernels take a destination buffer, the way ggml does.
 
-**An unmanaged hash map for the tensor table.** The managed `std.StringHashMap` stores the allocator inside itself. The loader builds an arena on the stack, hands out `arena.allocator()`, then copies the arena into the returned struct at a different address, leaving the map holding a pointer to a dead stack slot. It works until the map grows, then it bus errors. `std.array_hash_map.String` stores no allocator, so there is nothing to dangle.
+**An unmanaged hash map for the tensor table.** The managed one stores the allocator inside itself, and the loader copies its arena to a different address, leaving the map pointing at a dead stack slot. It works until the map grows, then it bus errors.
 
-**The matmul demands contiguous operands.** A transposed view reads correctly but scattered, and indexing through strides would silently run 6x slower. Demanding contiguity forces the copy to be written at the call site, where a profiler can find it later.
+**The matmul demands contiguous operands.** Indexing a transposed view through strides reads correctly and runs 6x slower. Demanding contiguity forces the copy to be written at the call site, where a profiler can find it.
 
-**Zero tolerance where nothing is computed.** The weights tests compare raw `u32` bit patterns, not floats within 1e-4. The matmul cross-check uses small integer inputs chosen so every partial sum is exact in f32, so it compares exactly too. A tolerance is for absorbing error from arithmetic you do not control, and that starts at the forward pass.
+**Zero tolerance where nothing is computed.** The weights tests compare raw `u32` bit patterns, and the matmul check uses integer inputs chosen so every partial sum is exact. A tolerance is for absorbing error from arithmetic you do not control, and that starts at the forward pass.
+
+**`matmulT`, not a materialised transpose.** Both operands walk stride 1 in the layout the file already has, so the unembedding skips a 154 MB copy made to read each number once.
+
+**The bias is its own op.** llm.c seeds the accumulator with it; ggml keeps a separate add node so its matmul stays generic across thirty architectures. This follows ggml. The arithmetic is 0.1% of the matmul it follows, and the real price is a second pass over the output.
+
+**Attention scores are `(n_heads, T, T)`.** Softmax normalises the last dimension, so the askee axis has to be last. That buffer is the only thing in the model growing as `T^2`: 432 bytes at three tokens, 50.3 MB per block at 1024.
+
+**Attention is not a primitive.** The other eight kernels know nothing about transformers. `scores` and `attnOut` know about heads, about `qkv` being three projections glued side by side, and about causality, which is what makes the masked half free rather than an extra pass. The price is that both need a second form for a KV cache.
+
+**One set of scratch buffers for all twelve blocks.** Every block has identical shapes, so block 0 sizes them all: ten allocations instead of a hundred and twenty. The residual stream is a single buffer that each block edits in place.
 
 ## layout
 
 ```
 engine/src/safetensors.zig   the container format: header lengths, dtypes, byte ranges
 engine/src/tensors.zig       shape, strides, views, contiguity
-engine/src/ops.zig           kernels. matmul today, more later
-engine/src/main.zig          the CLI: arguments, diagnostics, exit codes
+engine/src/ops.zig           the ten kernels, grouped by what their shape means
+engine/src/config.zig        config.json next to the weights: heads, layers, eps
+engine/src/main.zig          the CLI: arguments, the forward pass, diagnostics
 engine/src/bench.zig         zig build bench
 engine/src/root.zig          the module's front door, re-exports only
 ref/                         Python scripts that produce the expected numbers
@@ -122,6 +175,8 @@ PROGRESS.md                  a running log
 peek.py           downloads the weights, lists the tensors, prints first values
 matmul_check.py   matmuls with integer inputs, so the comparison needs no tolerance
 trace.py          a from-scratch GPT-2 forward pass, every intermediate printed
+tok.py            encode and decode, until pixference has its own BPE
+predict.sh        tokenize, run the engine, decode the prediction
 ```
 
 `trace.py` is the one that matters for the forward pass. It uses only the raw
@@ -135,11 +190,14 @@ CROSS-CHECK vs huggingface GPT2LMHeadModel
    match @ 1e-4 : True
 ```
 
-Two GPT-2 details are in there because they are the easy ones to get wrong, and
-both produce fluent garbage rather than a crash. `Conv1D` stores weights as
-`(in, out)`, so it is `x @ w + b` with no transpose, unlike `nn.Linear`. And
-GPT-2 uses the tanh approximation of GELU, not the exact erf form, which differ
-by about 1e-3.
+Three GPT-2 details are in there because they are the easy ones to get wrong,
+and all three produce fluent garbage rather than a crash. `Conv1D` stores
+weights as `(in, out)`, so it is `x @ w + b` with no transpose, unlike
+`nn.Linear`. GPT-2 uses the tanh approximation of GELU, not the exact erf form,
+which differ by about 1e-3, enough to miss a 1e-4 tolerance. And there is no
+`lm_head` in the file at all: the weights are tied, so `wte` is both the
+embedding table and the output layer. A logit is the dot product of the final
+hidden state with that token's own embedding row.
 
 ## notes on the safetensors format
 
@@ -155,4 +213,9 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-The forward pass, then generation and a KV cache, then making it fast, then a modern architecture, then serving. One piece at a time, each checked against Python before moving on.
+The generation loop, which is where `T` stops being a constant. Then a KV
+cache, because regenerating twenty tokens from a three token prompt currently
+costs 21.2 GMAC of recomputation against 1.9 with a cache. Then a BPE
+tokenizer, then making it fast, then a Llama shaped model, then serving.
+
+One piece at a time, each checked against Python before moving on.
