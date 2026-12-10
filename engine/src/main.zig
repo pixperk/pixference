@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const wte = try Tensor.init(try archive.tensorF32("wte.weight"), wte_info.shape);
     const wpe = try Tensor.init(try archive.tensorF32("wpe.weight"), wpe_info.shape);
-    const d = wte.shape[1];
+    const d = wte.shape[1]; // the residual width, 768. read off the file, never typed
     print("\nwte {any}  wpe {any}  width {d}\n", .{ wte.shape[0..2], wpe.shape[0..2], d });
 
     // token ids off the command line. a tokenizer replaces this later and
@@ -71,7 +71,10 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    const x_buf = try arena.alloc(f32, ids.len * d);
+    const T = ids.len; // how many tokens this run is processing
+
+    // stage 0: wte[id] + wpe[pos] -> the residual stream, (T, d)
+    const x_buf = try arena.alloc(f32, T * d);
     const x = engine.ops.embed(wte, wpe, ids, x_buf) catch |err| {
         print("embed failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
@@ -85,8 +88,15 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    // Block 0's first LayerNorm. Epsilon is 1e-5 for GPT-2, from
-    // config.json's layer_norm_epsilon, so ops.zig never has to know it.
+    // The only numbers in this file typed by hand. They live in config.json,
+    // next to model.safetensors, and parsing it removes all of them. Nothing
+    // here is derivable from the weights: the header gives shapes, and no
+    // shape says how 768 splits into heads.
+    const n_heads: u64 = 12; // config.json n_head
+    const ln_eps: f32 = 1e-5; // config.json layer_norm_epsilon
+
+    // stage 1: ln_1(x), each row to mean 0 variance 1 then gamma and beta.
+    // eps stays a caller's argument so ops.zig never has to know a GPT-2 number.
     const g_info = archive.tensors.get("h.0.ln_1.weight") orelse {
         print("h.0.ln_1.weight is not in this file\n", .{});
         std.process.exit(1);
@@ -98,8 +108,8 @@ pub fn main(init: std.process.Init) !void {
     const ln_1_w = try Tensor.init(try archive.tensorF32("h.0.ln_1.weight"), g_info.shape);
     const ln_1_b = try Tensor.init(try archive.tensorF32("h.0.ln_1.bias"), b_info.shape);
 
-    const ln_buf = try arena.alloc(f32, ids.len * d);
-    const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, 1e-5, ln_buf) catch |err| {
+    const ln_buf = try arena.alloc(f32, T * d);
+    const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, ln_eps, ln_buf) catch |err| {
         print("layernorm failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -115,6 +125,8 @@ pub fn main(init: std.process.Init) !void {
         @as(f64, -0.042636), @as(f64, -0.115150), @as(f64, -0.029298), @as(f64, 0.024539),
     });
 
+    // stage 2: x_ln @ c_attn + bias -> (T, 3d). Conv1D stores (in, out),
+    // so the weight goes in as-is. no transpose.
     const qkv_weight_info = archive.tensors.get("h.0.attn.c_attn.weight") orelse {
         print("h.0.attn.c_attn.weight is not in this file\n", .{});
         std.process.exit(1);
@@ -128,8 +140,8 @@ pub fn main(init: std.process.Init) !void {
     const c_attn_w = try Tensor.init(try archive.tensorF32("h.0.attn.c_attn.weight"), qkv_weight_info.shape);
     const c_attn_b = try Tensor.init(try archive.tensorF32("h.0.attn.c_attn.bias"), qkv_bias_info.shape);
 
-    const qkv_buf = try arena.alloc(f32, ids.len * c_attn_w.shape[1]);
-    const res = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
+    const qkv_buf = try arena.alloc(f32, T * c_attn_w.shape[1]);
+    const qkv = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
         print("matmul failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -139,14 +151,67 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    print("\nstage 2, c_attn -> qkv       shape {any}\n", .{res.shape[0..2]});
-    for (0..res.shape[0]) |i| {
-        const r = try res.row(i);
+    print("\nstage 2, c_attn -> qkv       shape {any}\n", .{qkv.shape[0..2]});
+    for (0..qkv.shape[0]) |i| {
+        const r = try qkv.row(i);
         print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
             i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
         });
     }
     print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
         @as(f64, 0.355993), @as(f64, -0.143703), @as(f64, -0.228663), @as(f64, -0.914539),
+    });
+
+    const score_buf = try arena.alloc(f32, n_heads * T * T);
+    const probs_buf = try arena.alloc(f32, score_buf.len);
+    const attent_out_buf = try arena.alloc(f32, T * d);
+
+    // stages 5 and 6: q.k/sqrt(hd) for every (head, asker, askee), masked
+    const scores = try engine.ops.scores(qkv, n_heads, score_buf);
+    // stage 7: each asker's row becomes a distribution over the askees
+    const probs = try engine.ops.softmax(scores, probs_buf);
+    // stage 8: the weighted sum over v, the 12 heads merged back into (T, d)
+    const attent_out = try engine.ops.attnOut(probs, qkv, attent_out_buf);
+
+    print("\nstage 5 and 6, q.k scaled + mask   shape {any}, head 0\n", .{scores.shape[0..3]});
+    for (0..T) |i| {
+        print("  asker {d:2}            ", .{i});
+        for (0..T) |j| print("{d:12.6}", .{scores.at(.{ 0, i, j })});
+        print("\n", .{});
+    }
+    print("  pytorch asker 2      {d:12.6} {d:12.6} {d:12.6}\n", .{
+        @as(f64, 0.724966), @as(f64, -0.508540), @as(f64, 0.507681),
+    });
+
+    print("\nstage 7, softmax                  shape {any}, head 0\n", .{probs.shape[0..3]});
+    for (0..T) |i| {
+        print("  asker {d:2}            ", .{i});
+        var row_sum: f64 = 0;
+        for (0..T) |j| {
+            const w = probs.at(.{ 0, i, j });
+            row_sum += w;
+            print("{d:12.6}", .{w});
+        }
+        print("    sum {d:.6}\n", .{row_sum});
+    }
+    print("  pytorch asker 2      {d:12.6} {d:12.6} {d:12.6}\n", .{
+        @as(f64, 0.477106), @as(f64, 0.138966), @as(f64, 0.383928),
+    });
+
+    print("\nstage 8, probs @ v, merged   shape {any}\n", .{attent_out.shape[0..2]});
+    for (0..attent_out.shape[0]) |i| {
+        const r = try attent_out.row(i);
+        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
+        });
+    }
+    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+        @as(f64, -0.047203), @as(f64, -0.045491), @as(f64, 0.146596), @as(f64, 0.001748),
+    });
+    // token 0 can only attend to itself, with weight exactly 1, so its output
+    // is its own v vector. this line must match the one above it bit for bit.
+    print("  v row 0, from qkv    {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+        qkv.at(.{ 0, 2 * d }),     qkv.at(.{ 0, 2 * d + 1 }),
+        qkv.at(.{ 0, 2 * d + 2 }), qkv.at(.{ 0, 2 * d + 3 }),
     });
 }
