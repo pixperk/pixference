@@ -273,6 +273,31 @@ pub fn main(init: std.process.Init) !void {
         const want = if (l < after_block.len) after_block[l] else [4]f64{ 0, 0, 0, 0 };
         try dumpRows(try std.fmt.bufPrint(&lbl, "after block {d:2}          ", .{l}), x_out, want);
     }
+
+    const ln_f_w = try archive.tensor("ln_f.weight");
+    const ln_f_b = try archive.tensor("ln_f.bias");
+
+    const ln_f_buf = try arena.alloc(f32, T * d);
+    const x_final = engine.ops.layernorm(x, ln_f_w, ln_f_b, ln_eps, ln_f_buf) catch |err| {
+        print("layernorm failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    const logits_buf = try arena.alloc(f32, T * wte.shape[0]);
+    const logits = engine.ops.matmulT(x_final, wte, logits_buf) catch |err| {
+        print("matmulT failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    // stage 16: the only layernorm on the stream itself, after 24 additions
+    try dumpRows("16. ln_f(x)              ", x_final, .{ -0.111646, -0.037578, -0.262461, 0.008913 });
+    // stage 17: wte does double duty, so a logit is a dot with a token's own row
+    try dumpRows("17. logits = x @ wte^T   ", logits, .{ -33.102116, -31.863813, -35.059978, -34.732552 });
+
+    // row 0 answers "after the". the prediction is the last row.
+    // the answer key is for one prompt, so only check against it for that one
+    const is_trace_prompt = T == 3 and ids[0] == 1169 and ids[1] == 3797 and ids[2] == 3332;
+    try dumpTop5("top 5 after the prompt", try logits.row(T - 1), is_trace_prompt);
 }
 const Tensor = engine.tensors.Tensor;
 
@@ -297,6 +322,38 @@ fn blockTensor(archive: *const engine.safetensors.Archive, layer: u64, suffix: [
     var buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, "h.{d}.{s}", .{ layer, suffix });
     return archive.tensor(name);
+}
+
+// ref/trace_output.txt's own top-5. ids, because decoding them needs a
+// tokenizer, which is a later step. 319 is ' on', then ' in' ' down' ' there' ' up'
+const want_top5 = [5]u64{ 319, 287, 866, 612, 510 };
+
+/// Prints the k largest logits of one row, repeated max rather than a sort:
+/// five passes over 50257 floats beats ordering all of them to look at five.
+/// Scaffolding for checking stage 17; the real sampler replaces it.
+fn dumpTop5(label: []const u8, row: Tensor, check: bool) !void {
+    const print = std.debug.print;
+    print("\n{s}\n", .{label});
+
+    var taken: [5]u64 = @splat(std.math.maxInt(u64));
+    for (0..5) |rank| {
+        var best: u64 = 0;
+        var best_v: f32 = -std.math.inf(f32);
+        for (0..row.shape[0]) |j| {
+            if (std.mem.indexOfScalar(u64, taken[0..rank], j) != null) continue;
+            if (row.data[j] > best_v) {
+                best_v = row.data[j];
+                best = j;
+            }
+        }
+        taken[rank] = best;
+        print("  id {d:6}   logit {d:10.4}", .{ best, best_v });
+        if (check) print("   pytorch id {d:6}  {s}", .{
+            want_top5[rank], if (best == want_top5[rank]) "ok" else "MISMATCH",
+        });
+        print("\n", .{});
+    }
+    print("  greedy pick -> id {d}\n", .{taken[0]});
 }
 
 /// Prints the first four values of every row next to PyTorch's row 0, which is
