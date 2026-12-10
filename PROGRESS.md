@@ -195,3 +195,26 @@ token 'sat', how each head splits its attention
    10    0.5885  0.1114  0.3001
    11    0.6719  0.1293  0.1988
 ```
+
+### 2. the transposed matmul
+
+- we don't need to flip the loops in the transpose multiplication. that's
+  because as it is transposed, the required elements are already sitting next
+  to each other. so the naive loop will provide us SIMD.
+
+```
+matmul    C[i][j] = sum_k A[i][k] * B[k][j]     B walks down a column, stride N
+matmulT   C[i][j] = sum_k A[i][k] * B[j][k]     B walks along a row,    stride 1
+```
+
+### 3. the causal half of attnOut
+
+- in the attention out function, we don't need to attend to every other token,
+  because every other token after the current one will be 0. so no need to dot
+  product with 0, as it will be 0.
+
+```
+for (0..t + 1) |t2|      not 0..T
+
+T = 1024, per block:   1,048,576 pairs ->  524,800 done
+```
