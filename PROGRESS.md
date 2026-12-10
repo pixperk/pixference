@@ -73,6 +73,9 @@ h.0.attn.c_attn.bias    len 2304
   pytorch   0.4803391396999359  -0.5254325866699219  -0.42926454544067383
 ```
 
+**completed:** mmap loader, safetensors header parsed, 160 tensors in a table,
+every value matching pytorch bit for bit. 19 tests.
+
 ## 2026-12-09
 
 ### 1. the tensor type
@@ -127,6 +130,9 @@ unbiased  (n-1)   -0.042610552     misses, the tolerance is 1e-4
 ```
 - i had tensorf32 return a const slice, because most of the time its data would be read.
 - these tensor operations are categorized in 3 categories. one is a normal matrix, where you have rank 2, so column and row. second is that the whole data is treated as one row, like in gelu. and then in layernorm and softmax, we actually normalize it based on the last dimension, and all the data is divided into runs based on that dimension.
+
+**completed:** the tensor type (shape, strides, views, transpose,
+materialise), naive matmul at 37 GFLOP/s, embedding, layernorm. 38 tests.
 
 ## 2026-12-10
 
@@ -218,3 +224,20 @@ for (0..t + 1) |t2|      not 0..T
 
 T = 1024, per block:   1,048,576 pairs ->  524,800 done
 ```
+
+### 4. gpt-2 has no output layer
+
+- gpt-2 doesn't have an output layer. we get the final x by layer normalizing
+  it with the final layer weights. and then we multiply it with the transpose
+  of wte, the same embedding table we started with.
+
+```
+x  ->  ln_f  ->  x_final  ->  @ wte^T  ->  logits
+
+the file holds ln_f.weight, ln_f.bias and wte.weight. there is no lm_head.
+wte is (50257, 768), so one logit is x_final dotted with that token's own row.
+```
+
+**completed:** gelu, addInto, softmax, addBias, scores, attnOut, matmulT,
+config.zig. the whole forward pass, twelve blocks, matching pytorch to 7e-6 at
+the logits, and the first token predicted: 'the cat sat' -> ' on'. 82 tests.
