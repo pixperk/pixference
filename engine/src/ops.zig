@@ -40,8 +40,8 @@ pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError
 // C(M,N) = A(M,K) @ B(K,N). j innermost: contiguous reads, 13x, and llvm vectorises it
 pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
-    if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
     if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
     if (dst.len != a.shape[0] * b.shape[1]) return TensorError.ShapeMismatch;
     const M = a.shape[0];
     const N = b.shape[1];
@@ -61,6 +61,32 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     }
 
     return tensors.Tensor.init(dst, &.{ M, N });
+}
+
+// a (M,K) @ b (N,K)^T -> dst (M,N). b stays as stored, so no 154 mb transpose
+pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
+    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    // the one guard matmul does differently: k is b's columns, not its rows
+    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
+
+    const M = a.shape[0];
+    const N = b.shape[0];
+    const K = a.shape[1];
+
+    for (0..M) |i| {
+        const a_off = i * K;
+        for (0..N) |j| {
+            const b_off = j * K;
+            var sum: f32 = 0;
+            // both rows walk stride 1, so this is a dot product, no ikj flip
+            for (0..K) |k| sum += a.data[a_off + k] * b.data[b_off + k];
+            dst[i * N + j] = sum;
+        }
+    }
+
+    return Tensor.init(dst, &.{ M, N });
 }
 
 // -------------------------------------------------------------------------
@@ -419,12 +445,12 @@ test "attnOut: agrees with torch, and row 1 needs two terms" {
     const qkv = try Tensor.init(&qbuf, &.{ 3, 12 });
 
     var pbuf = [_]f32{
-        1, 0,    0, // head 0
+        1,    0,    0, // head 0
         0.25, 0.75, 0,
         0.5,  0.2,  0.3,
-        1, 0,    0, // head 1
-        0.6,  0.4,  0,
-        0.1,  0.1,  0.8,
+        1,   0,   0, // head 1
+        0.6, 0.4, 0,
+        0.1, 0.1, 0.8,
     };
     const probs = try Tensor.init(&pbuf, &.{ 2, 3, 3 });
 
@@ -635,7 +661,7 @@ test "matmul: an identity matrix leaves the operand alone" {
 }
 
 test "matmul: rejects bad operands" {
-    // The guards run in order: rank, inner dimensions, contiguity, dst length.
+    // The guards run in order: rank, contiguity, inner dimensions, dst length.
     // A test can only reach guard N by satisfying 1 through N-1.
     var abuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
     var bbuf = [_]f32{ 7, 8, 9, 10, 11, 12 };
@@ -649,8 +675,8 @@ test "matmul: rejects bad operands" {
     // inner dims 3 vs 2
     try std.testing.expectError(TensorError.InnerDimensionMismatch, matmul(a, a, &cbuf));
 
-    // a transposed operand is a view with non-natural strides. the inner
-    // dimensions have to agree first, so tr is (3,2) and the right operand (2,2).
+    // a transposed operand is a view with non-natural strides, and contiguity
+    // is checked before the shapes, so this fails on the strides alone.
     const tr = try a.transpose();
     var sq = [_]f32{ 1, 0, 0, 1 };
     const eye2 = try Tensor.init(&sq, &.{ 2, 2 });
@@ -769,6 +795,111 @@ test "matmul: agrees with pytorch, exactly" {
         try std.testing.expectEqual(c.sum, sum);
         try std.testing.expectEqual(c.abs_sum, abs_sum);
     }
+}
+
+test "matmulT: the case you can check on paper" {
+    //  [ 1 2 3 ]   [ 1  4  7 10 ]     [ 14 32  50  68 ]
+    //  [ 4 5 6 ] @ [ 2  5  8 11 ]  =  [ 32 77 122 167 ]
+    //              [ 3  6  9 12 ]
+    // b is stored as (4,3) rows, so row j of b is the column j above.
+    // 4*1 + 5*2 + 6*3 = 32
+    var abuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var bbuf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var cbuf: [8]f32 = undefined;
+
+    const a = try Tensor.init(&abuf, &.{ 2, 3 });
+    const b = try Tensor.init(&bbuf, &.{ 4, 3 });
+    const c = try matmulT(a, b, &cbuf);
+
+    try std.testing.expectEqualSlices(f32, &.{ 14, 32, 50, 68, 32, 77, 122, 167 }, &cbuf);
+    try std.testing.expectEqual([4]u64{ 2, 4, 1, 1 }, c.shape);
+    try std.testing.expectEqual([4]u64{ 4, 1, 0, 0 }, c.strides);
+    try std.testing.expectEqual(@as(f32, 122), c.at(.{ 1, 2 }));
+}
+
+test "matmulT: it is b transposed, not b" {
+    // square operands, so both readings typecheck and only the numbers tell.
+    //   a @ b^T = [ 17 23 ]        a @ b = [ 19 22 ]
+    //             [ 39 53 ]                [ 43 50 ]
+    // all four slots differ, so reading b the wrong way cannot hide anywhere.
+    var abuf = [_]f32{ 1, 2, 3, 4 };
+    var bbuf = [_]f32{ 5, 6, 7, 8 };
+    var cbuf: [4]f32 = undefined;
+    const a = try Tensor.init(&abuf, &.{ 2, 2 });
+    const b = try Tensor.init(&bbuf, &.{ 2, 2 });
+
+    _ = try matmulT(a, b, &cbuf);
+    try std.testing.expectEqualSlices(f32, &.{ 17, 23, 39, 53 }, &cbuf);
+
+    var mm: [4]f32 = undefined;
+    _ = try matmul(a, b, &mm);
+    try std.testing.expectEqualSlices(f32, &.{ 19, 22, 43, 50 }, &mm);
+}
+
+test "matmulT: dst is M by N, and N is b's rows" {
+    // the whole point of the op: K and N differ, so an M*K sized dst is wrong.
+    // M is 1 here, which is also the decode case, one token against the vocab.
+    var abuf = [_]f32{ 1, 1, 1, 1 }; // (1,4)
+    var bbuf = [_]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 2, 2, 2, 2 }; // (3,4)
+    const a = try Tensor.init(&abuf, &.{ 1, 4 });
+    const b = try Tensor.init(&bbuf, &.{ 3, 4 });
+
+    var right: [3]f32 = undefined;
+    const c = try matmulT(a, b, &right);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 1, 8 }, &right);
+    try std.testing.expectEqual([4]u64{ 1, 3, 1, 1 }, c.shape);
+
+    // M*K, the shape a guard reading b's columns would have demanded
+    var wrong: [4]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, matmulT(a, b, &wrong));
+}
+
+test "matmulT: agrees with matmul once b is materialised transposed" {
+    // the two routes to the same answer. matmulT skips the copy, which at the
+    // unembedding is 154 mb of it.
+    const gpa = std.testing.allocator;
+    var abuf = [_]f32{ 1, 2, 3, 4, 5, 6 }; // (2,3)
+    var bbuf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }; // (4,3)
+
+    const a = try Tensor.init(&abuf, &.{ 2, 3 });
+    const b = try Tensor.init(&bbuf, &.{ 4, 3 });
+
+    const bt = try b.transpose(); // (3,4) view, strides (1,3)
+    const flat = try gpa.alloc(f32, bt.numel());
+    defer gpa.free(flat);
+    const bt_dense = try bt.toContiguous(flat);
+
+    var slow: [8]f32 = undefined;
+    var fast: [8]f32 = undefined;
+    _ = try matmul(a, bt_dense, &slow);
+    _ = try matmulT(a, b, &fast);
+
+    // small integers, so the two summation orders round identically
+    try std.testing.expectEqualSlices(f32, &slow, &fast);
+}
+
+test "matmulT: rejects bad operands" {
+    // rank, contiguity, inner dimensions, dst length, same order as matmul
+    var abuf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var bbuf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var cbuf: [8]f32 = undefined;
+    const a = try Tensor.init(&abuf, &.{ 2, 3 });
+    const b = try Tensor.init(&bbuf, &.{ 4, 3 });
+
+    const v = try Tensor.init(&abuf, &.{6});
+    try std.testing.expectError(TensorError.NotAMatrix, matmulT(v, b, &cbuf));
+    try std.testing.expectError(TensorError.NotAMatrix, matmulT(a, v, &cbuf));
+
+    const tr = try a.transpose();
+    try std.testing.expectError(TensorError.NotContiguous, matmulT(tr, b, &cbuf));
+
+    // (2,3) and (3,2): legal for matmul, wrong for this op. b's columns is 2
+    var sq = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const b32 = try Tensor.init(&sq, &.{ 3, 2 });
+    try std.testing.expectError(TensorError.InnerDimensionMismatch, matmulT(a, b32, &cbuf));
+
+    var small: [4]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, matmulT(a, b, &small));
 }
 
 test "layernorm: hand checkable, and each row stands alone" {
