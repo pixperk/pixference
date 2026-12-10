@@ -4,6 +4,7 @@
 pub const safetensors = @import("safetensors.zig");
 pub const tensors = @import("tensors.zig");
 pub const ops = @import("ops.zig");
+pub const conf = @import("config.zig");
 
 // `pub const x = @import(...)` is a LAZY declaration: Zig only analyses it when
 // something uses it, so on its own it does not make that file's tests run.
@@ -15,4 +16,5 @@ test {
     _ = safetensors;
     _ = tensors;
     _ = ops;
+    _ = conf;
 }

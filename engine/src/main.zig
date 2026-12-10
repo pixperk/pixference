@@ -76,6 +76,26 @@ pub fn main(init: std.process.Init) !void {
 
     // stage 0: wte[id] + wpe[pos] -> the residual stream, (T, d)
     const x_buf = try arena.alloc(f32, T * d);
+
+    const conf = try engine.conf.load(arena, io, tensor_path);
+    const n_heads = conf.n_head;
+    const ln_eps = conf.layer_norm_epsilon;
+
+    // one set of scratch for the whole stack: every block has identical
+    // shapes, so block 0's weights are the right thing to size by. allocating
+    // per block would cost 12x this for no reason.
+    const qkv_cols = (try archive.tensor("h.0.attn.c_attn.weight")).shape[1]; // 3d
+    const hidden = (try archive.tensor("h.0.mlp.c_fc.weight")).shape[1]; // 4d
+    const ln_buf = try arena.alloc(f32, T * d);
+    const qkv_buf = try arena.alloc(f32, T * qkv_cols);
+    const score_buf = try arena.alloc(f32, n_heads * T * T); // the T^2 one
+    const probs_buf = try arena.alloc(f32, score_buf.len);
+    const attent_out_buf = try arena.alloc(f32, T * d);
+    const atten_proj_buf = try arena.alloc(f32, T * d);
+    const ln_2_buf = try arena.alloc(f32, T * d);
+    const fc_buf = try arena.alloc(f32, T * hidden);
+    const gelu_buf = try arena.alloc(f32, T * hidden);
+    const mlp_proj_buf = try arena.alloc(f32, T * d);
     const x = engine.ops.embed(wte, wpe, ids, x_buf) catch |err| {
         print("embed failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
@@ -89,200 +109,200 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    // the only numbers typed by hand. they live in config.json, next to
-    // model.safetensors, and parsing it removes both. not derivable from the
-    // weights: the header gives shapes, and no shape says how d splits
-    const n_heads: u64 = 12; // config.json n_head
-    const ln_eps: f32 = 1e-5; // config.json layer_norm_epsilon
+    // the twelve blocks. identical shapes, their own weights, one buffer set
+    // between them: x_buf is the only thing that crosses a block boundary.
+    for (0..conf.n_layer) |l| {
+        const trace = l == 0; // only block 0 can be checked stage by stage
+        // stage 1: ln_1(x), each row to mean 0 variance 1 then gamma and beta.
+        // eps is a caller's argument so ops.zig never learns a gpt-2 number
+        const ln_1_w = try blockTensor(&archive, l, "ln_1.weight");
+        const ln_1_b = try blockTensor(&archive, l, "ln_1.bias");
 
-    // stage 1: ln_1(x), each row to mean 0 variance 1 then gamma and beta.
-    // eps is a caller's argument so ops.zig never learns a gpt-2 number
-    const ln_1_w = try archive.tensor("h.0.ln_1.weight");
-    const ln_1_b = try archive.tensor("h.0.ln_1.bias");
+        const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, ln_eps, ln_buf) catch |err| {
+            print("layernorm failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
 
-    const ln_buf = try arena.alloc(f32, T * d);
-    const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, ln_eps, ln_buf) catch |err| {
-        print("layernorm failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
+        if (trace) try dumpRows("stage 1, ln_1(x)          ", x_ln, .{ -0.042636, -0.115150, -0.029298, 0.024539 });
 
-    print("\nstage 1, ln_1(x)             shape {any}\n", .{x_ln.shape[0..2]});
-    for (0..x_ln.shape[0]) |i| {
-        const r = try x_ln.row(i);
-        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
-        });
-    }
-    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-        @as(f64, -0.042636), @as(f64, -0.115150), @as(f64, -0.029298), @as(f64, 0.024539),
-    });
+        // stage 2: x_ln @ c_attn + bias -> (T, 3d). conv1d stores (in, out), so
+        // the weight goes in as-is. no transpose, and this is gpt-2's big trap
+        const c_attn_w = try blockTensor(&archive, l, "attn.c_attn.weight");
+        const c_attn_b = try blockTensor(&archive, l, "attn.c_attn.bias");
 
-    // stage 2: x_ln @ c_attn + bias -> (T, 3d). conv1d stores (in, out), so
-    // the weight goes in as-is. no transpose, and this is gpt-2's big trap
-    const c_attn_w = try archive.tensor("h.0.attn.c_attn.weight");
-    const c_attn_b = try archive.tensor("h.0.attn.c_attn.bias");
+        const qkv = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
+            print("matmul failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
 
-    const qkv_buf = try arena.alloc(f32, T * c_attn_w.shape[1]);
-    const qkv = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
-        print("matmul failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
+        engine.ops.addBias(c_attn_b, qkv_buf) catch |err| {
+            print("addBias failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
 
-    engine.ops.addBias(c_attn_b, qkv_buf) catch |err| {
-        print("addBias failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
+        if (trace) try dumpRows("stage 2, c_attn -> qkv    ", qkv, .{ 0.355993, -0.143703, -0.228663, -0.914539 });
 
-    print("\nstage 2, c_attn -> qkv       shape {any}\n", .{qkv.shape[0..2]});
-    for (0..qkv.shape[0]) |i| {
-        const r = try qkv.row(i);
-        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
-        });
-    }
-    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-        @as(f64, 0.355993), @as(f64, -0.143703), @as(f64, -0.228663), @as(f64, -0.914539),
-    });
+        // scores and probs are n_heads*T*T, the only buffers that grow as T^2.
+        // 432 bytes at T=3, 50 MB a block at T=1024. that is why flash exists
+        // stages 5 and 6: q.k/sqrt(hd) for every (head, asker, askee), masked
+        const scores = try engine.ops.scores(qkv, n_heads, score_buf);
+        // stage 7: each asker's row becomes a distribution over the askees
+        const probs = try engine.ops.softmax(scores, probs_buf);
+        // stage 8: the weighted sum over v. the heads merge by where they write
+        const attent_out = try engine.ops.attnOut(probs, qkv, attent_out_buf);
 
-    const score_buf = try arena.alloc(f32, n_heads * T * T);
-    const probs_buf = try arena.alloc(f32, score_buf.len);
-    const attent_out_buf = try arena.alloc(f32, T * d);
+        // stages 5 to 8 print as one gated block: two of them are rank 3, so
+        // row() does not reach them and the loops have to be written out
+        if (trace) {
+            print("\nstage 5 and 6, q.k scaled + mask   shape {any}, head 0\n", .{scores.shape[0..3]});
+            for (0..T) |i| {
+                print("  asker {d:2}            ", .{i});
+                for (0..T) |j| print("{d:12.6}", .{scores.at(.{ 0, i, j })});
+                print("\n", .{});
+            }
+            print("  pytorch asker 2      {d:12.6} {d:12.6} {d:12.6}\n", .{
+                @as(f64, 0.724966), @as(f64, -0.508540), @as(f64, 0.507681),
+            });
 
-    // scores and probs are n_heads*T*T, the only buffers that grow as T^2.
-    // 432 bytes at T=3, 50 MB a block at T=1024. that is why flash exists
-    // stages 5 and 6: q.k/sqrt(hd) for every (head, asker, askee), masked
-    const scores = try engine.ops.scores(qkv, n_heads, score_buf);
-    // stage 7: each asker's row becomes a distribution over the askees
-    const probs = try engine.ops.softmax(scores, probs_buf);
-    // stage 8: the weighted sum over v. the heads merge by where they write
-    const attent_out = try engine.ops.attnOut(probs, qkv, attent_out_buf);
+            print("\nstage 7, softmax                  shape {any}, head 0\n", .{probs.shape[0..3]});
+            for (0..T) |i| {
+                print("  asker {d:2}            ", .{i});
+                var row_sum: f64 = 0;
+                for (0..T) |j| {
+                    const w = probs.at(.{ 0, i, j });
+                    row_sum += w;
+                    print("{d:12.6}", .{w});
+                }
+                print("    sum {d:.6}\n", .{row_sum});
+            }
+            print("  pytorch asker 2      {d:12.6} {d:12.6} {d:12.6}\n", .{
+                @as(f64, 0.477106), @as(f64, 0.138966), @as(f64, 0.383928),
+            });
 
-    print("\nstage 5 and 6, q.k scaled + mask   shape {any}, head 0\n", .{scores.shape[0..3]});
-    for (0..T) |i| {
-        print("  asker {d:2}            ", .{i});
-        for (0..T) |j| print("{d:12.6}", .{scores.at(.{ 0, i, j })});
-        print("\n", .{});
-    }
-    print("  pytorch asker 2      {d:12.6} {d:12.6} {d:12.6}\n", .{
-        @as(f64, 0.724966), @as(f64, -0.508540), @as(f64, 0.507681),
-    });
-
-    print("\nstage 7, softmax                  shape {any}, head 0\n", .{probs.shape[0..3]});
-    for (0..T) |i| {
-        print("  asker {d:2}            ", .{i});
-        var row_sum: f64 = 0;
-        for (0..T) |j| {
-            const w = probs.at(.{ 0, i, j });
-            row_sum += w;
-            print("{d:12.6}", .{w});
+            print("\nstage 8, probs @ v, merged   shape {any}\n", .{attent_out.shape[0..2]});
+            for (0..attent_out.shape[0]) |i| {
+                const r = try attent_out.row(i);
+                print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+                    i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
+                });
+            }
+            print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+                @as(f64, -0.047203), @as(f64, -0.045491), @as(f64, 0.146596), @as(f64, 0.001748),
+            });
+            // token 0 can only attend to itself, with weight exactly 1, so its output
+            // is its own v vector. this line must match the one above it bit for bit.
+            print("  v row 0, from qkv    {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+                qkv.at(.{ 0, 2 * d }),     qkv.at(.{ 0, 2 * d + 1 }),
+                qkv.at(.{ 0, 2 * d + 2 }), qkv.at(.{ 0, 2 * d + 3 }),
+            });
         }
-        print("    sum {d:.6}\n", .{row_sum});
+
+        // stage 9: attn.c_proj, (d, d). the only op in attention where one head's
+        // output can reach another head's columns. no block structure in it
+        const c_proj_w = try blockTensor(&archive, l, "attn.c_proj.weight");
+        const c_proj_b = try blockTensor(&archive, l, "attn.c_proj.bias");
+        const atten_proj = engine.ops.matmul(attent_out, c_proj_w, atten_proj_buf) catch |err| {
+            print("matmul failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        engine.ops.addBias(c_proj_b, atten_proj_buf) catch |err| {
+            print("addBias failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+
+        if (trace) try dumpRows("stage 9, attn.c_proj      ", atten_proj, .{ -0.417436, -0.311160, 0.790936, 0.014430 });
+
+        // stage 10: the first residual, in place, so x_buf stops holding stage 0
+        const x_attn = engine.ops.addInto(atten_proj, x_buf) catch |err| {
+            print("addInto failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (trace) try dumpRows("stage 10, x + attn        ", x_attn, .{ -0.487475, -0.606738, 0.869694, 0.066274 });
+
+        // stage 11: ln_2, the mlp branch's own copy. pre-ln, so it reads the
+        // stream and never writes it, which is what keeps 12 blocks trainable
+        const ln_2_w = try blockTensor(&archive, l, "ln_2.weight");
+        const ln_2_b = try blockTensor(&archive, l, "ln_2.bias");
+        const x_ln2 = engine.ops.layernorm(x_attn, ln_2_w, ln_2_b, ln_eps, ln_2_buf) catch |err| {
+            print("layernorm failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (trace) try dumpRows("stage 11, ln_2(x)         ", x_ln2, .{ -0.019011, -0.089589, 0.176246, 0.092618 });
+
+        // stage 12: mlp.c_fc widens d to 4d. the 3072 comes off the weight
+        const c_fc_w = try blockTensor(&archive, l, "mlp.c_fc.weight");
+        const c_fc_b = try blockTensor(&archive, l, "mlp.c_fc.bias");
+        const x_fc = engine.ops.matmul(x_ln2, c_fc_w, fc_buf) catch |err| {
+            print("matmul failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        engine.ops.addBias(c_fc_b, fc_buf) catch |err| {
+            print("addBias failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (trace) try dumpRows("stage 12, c_fc 768->3072  ", x_fc, .{ 0.103917, -2.684440, -3.143158, -2.129766 });
+
+        // stage 13: gelu, elementwise, so the op never looks at the shape
+        const x_gelu = engine.ops.gelu(x_fc, gelu_buf) catch |err| {
+            print("gelu failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (trace) try dumpRows("stage 13, gelu            ", x_gelu, .{ 0.056259, -0.009278, -0.002272, -0.035135 });
+
+        // stage 14: mlp.c_proj narrows 4d back to d, residual width again
+        const mlp_proj_w = try blockTensor(&archive, l, "mlp.c_proj.weight");
+        const mlp_proj_b = try blockTensor(&archive, l, "mlp.c_proj.bias");
+        const x_mlp = engine.ops.matmul(x_gelu, mlp_proj_w, mlp_proj_buf) catch |err| {
+            print("matmul failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        engine.ops.addBias(mlp_proj_b, mlp_proj_buf) catch |err| {
+            print("addBias failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (trace) try dumpRows("stage 14, c_proj 3072->768 ", x_mlp, .{ -0.069524, -0.336762, -0.563875, 0.407331 });
+
+        // stage 15: the second residual, and the end of block 0. eleven more
+        // blocks read this and do the same thing to it
+        const x_out = engine.ops.addInto(x_mlp, x_buf) catch |err| {
+            print("addInto failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        // one line per block, checked against ref/trace_output.txt's tail
+        var lbl: [40]u8 = undefined;
+        const want = if (l < after_block.len) after_block[l] else [4]f64{ 0, 0, 0, 0 };
+        try dumpRows(try std.fmt.bufPrint(&lbl, "after block {d:2}          ", .{l}), x_out, want);
     }
-    print("  pytorch asker 2      {d:12.6} {d:12.6} {d:12.6}\n", .{
-        @as(f64, 0.477106), @as(f64, 0.138966), @as(f64, 0.383928),
-    });
+}
+const Tensor = engine.tensors.Tensor;
 
-    print("\nstage 8, probs @ v, merged   shape {any}\n", .{attent_out.shape[0..2]});
-    for (0..attent_out.shape[0]) |i| {
-        const r = try attent_out.row(i);
-        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
-        });
-    }
-    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-        @as(f64, -0.047203), @as(f64, -0.045491), @as(f64, 0.146596), @as(f64, 0.001748),
-    });
-    // token 0 can only attend to itself, with weight exactly 1, so its output
-    // is its own v vector. this line must match the one above it bit for bit.
-    print("  v row 0, from qkv    {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
-        qkv.at(.{ 0, 2 * d }),     qkv.at(.{ 0, 2 * d + 1 }),
-        qkv.at(.{ 0, 2 * d + 2 }), qkv.at(.{ 0, 2 * d + 3 }),
-    });
-
-    // stage 9: attn.c_proj, (d, d). the only op in attention where one head's
-    // output can reach another head's columns. no block structure in it
-    const c_proj_w = try archive.tensor("h.0.attn.c_proj.weight");
-    const c_proj_b = try archive.tensor("h.0.attn.c_proj.bias");
-    const atten_proj_buf = try arena.alloc(f32, T * d);
-    const atten_proj = engine.ops.matmul(attent_out, c_proj_w, atten_proj_buf) catch |err| {
-        print("matmul failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    engine.ops.addBias(c_proj_b, atten_proj_buf) catch |err| {
-        print("addBias failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-
-    try dumpRows("stage 9, attn.c_proj      ", atten_proj, .{ -0.417436, -0.311160, 0.790936, 0.014430 });
-
-    // stage 10: the first residual, in place, so x_buf stops holding stage 0
-    const x_attn = engine.ops.addInto(atten_proj, x_buf) catch |err| {
-        print("addInto failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    try dumpRows("stage 10, x + attn        ", x_attn, .{ -0.487475, -0.606738, 0.869694, 0.066274 });
-
-    // stage 11: ln_2, the mlp branch's own copy. pre-ln, so it reads the
-    // stream and never writes it, which is what keeps 12 blocks trainable
-    const ln_2_w = try archive.tensor("h.0.ln_2.weight");
-    const ln_2_b = try archive.tensor("h.0.ln_2.bias");
-    const ln_2_buf = try arena.alloc(f32, T * d);
-    const x_ln2 = engine.ops.layernorm(x_attn, ln_2_w, ln_2_b, ln_eps, ln_2_buf) catch |err| {
-        print("layernorm failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    try dumpRows("stage 11, ln_2(x)         ", x_ln2, .{ -0.019011, -0.089589, 0.176246, 0.092618 });
-
-    // stage 12: mlp.c_fc widens d to 4d. the 3072 comes off the weight
-    const c_fc_w = try archive.tensor("h.0.mlp.c_fc.weight");
-    const c_fc_b = try archive.tensor("h.0.mlp.c_fc.bias");
-    const hidden = c_fc_w.shape[1];
-    const fc_buf = try arena.alloc(f32, T * hidden);
-    const x_fc = engine.ops.matmul(x_ln2, c_fc_w, fc_buf) catch |err| {
-        print("matmul failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    engine.ops.addBias(c_fc_b, fc_buf) catch |err| {
-        print("addBias failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    try dumpRows("stage 12, c_fc 768->3072  ", x_fc, .{ 0.103917, -2.684440, -3.143158, -2.129766 });
-
-    // stage 13: gelu, elementwise, so the op never looks at the shape
-    const gelu_buf = try arena.alloc(f32, T * hidden);
-    const x_gelu = engine.ops.gelu(x_fc, gelu_buf) catch |err| {
-        print("gelu failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    try dumpRows("stage 13, gelu            ", x_gelu, .{ 0.056259, -0.009278, -0.002272, -0.035135 });
-
-    // stage 14: mlp.c_proj narrows 4d back to d, residual width again
-    const mlp_proj_w = try archive.tensor("h.0.mlp.c_proj.weight");
-    const mlp_proj_b = try archive.tensor("h.0.mlp.c_proj.bias");
-    const mlp_proj_buf = try arena.alloc(f32, T * d);
-    const x_mlp = engine.ops.matmul(x_gelu, mlp_proj_w, mlp_proj_buf) catch |err| {
-        print("matmul failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    engine.ops.addBias(mlp_proj_b, mlp_proj_buf) catch |err| {
-        print("addBias failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    try dumpRows("stage 14, c_proj 3072->768 ", x_mlp, .{ -0.069524, -0.336762, -0.563875, 0.407331 });
-
-    // stage 15: the second residual, and the end of block 0. eleven more
-    // blocks read this and do the same thing to it
-    const x_out = engine.ops.addInto(x_mlp, x_buf) catch |err| {
-        print("addInto failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    try dumpRows("stage 15, x + mlp, BLOCK 0", x_out, .{ -0.556998, -0.943499, 0.305819, 0.473605 });
+// ref/trace_output.txt, the "after block N" tail: row 0's first four values.
+// twelve entries, so pointing this binary at a deeper model prints zeros here
+// rather than reading past the end.
+const after_block = [_][4]f64{
+    .{ -0.556998, -0.943499, 0.305819, 0.473605 },
+    .{ -0.703278, -1.208304, 0.580388, 0.318581 },
+    .{ -0.390360, -1.387272, 0.494973, 0.339614 },
+    .{ -0.365191, -1.368271, 0.572699, 0.327877 },
+    .{ -0.523441, -1.446450, 0.499137, 0.256492 },
+    .{ -0.520705, -1.539815, 0.552617, 0.203365 },
+    .{ -0.593299, -1.532403, 0.597618, 0.113689 },
+    .{ -0.661974, -1.424629, 0.464780, -0.030552 },
+    .{ -0.649105, -1.367244, 0.428262, -0.104495 },
+    .{ -0.733691, -1.292548, 0.176763, -0.132338 },
+    .{ -0.903759, -1.099127, -0.139089, -0.138065 },
+    .{ -0.571480, -0.195178, -0.890797, 0.666918 },
+};
+fn blockTensor(archive: *const engine.safetensors.Archive, layer: u64, suffix: []const u8) !Tensor {
+    var buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, "h.{d}.{s}", .{ layer, suffix });
+    return archive.tensor(name);
 }
 
 /// Prints the first four values of every row next to PyTorch's row 0, which is
 /// the only check that matters while the stages are unverified. Matrices only;
 /// the rank 3 score blocks are printed inline with at().
-fn dumpRows(label: []const u8, t: engine.tensors.Tensor, want: [4]f64) !void {
+fn dumpRows(label: []const u8, t: Tensor, want: [4]f64) !void {
     const print = std.debug.print;
     print("\n{s}  shape {any}\n", .{ label, t.shape[0..2] });
     for (0..t.shape[0]) |i| {
@@ -295,4 +315,3 @@ fn dumpRows(label: []const u8, t: engine.tensors.Tensor, want: [4]f64) !void {
         want[0], want[1], want[2], want[3],
     });
 }
-
