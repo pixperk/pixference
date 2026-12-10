@@ -6,7 +6,8 @@ const Io = std.Io;
 
 pub const TensorError = error{
     TooManyDimensions,
-    ZeroDimensions,
+    ZeroDimensions, // rank 0, not a zero length dimension
+    ZeroLengthDimension, // a dimension of 0, so the row divisions would trap
     ShapeMismatch, // buffer length disagrees with the shape product
     Overflow, // std.math.mul on the shape product; zig error tags are global
     NotAMatrix,

@@ -61,7 +61,7 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
 }
 
 // -------------------------------------------------------------------------
-// row reductions
+// row ops: layernorm and softmax reduce a row, addBias broadcasts into one
 // -------------------------------------------------------------------------
 
 // each row to mean 0 variance 1, then the learned gamma and beta. eps is the caller's
@@ -70,6 +70,7 @@ pub fn layernorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: f32, dst: []f32) T
     if (!x.isContiguous()) return TensorError.NotContiguous;
 
     const row_len = x.shape[x.rank - 1];
+    if (row_len == 0) return TensorError.ZeroLengthDimension;
     const n_rows = x.numel() / row_len;
 
     if (gamma.shape[0] != row_len or beta.shape[0] != row_len) return TensorError.ShapeMismatch;
@@ -108,6 +109,7 @@ pub fn softmax(x: Tensor, dst: []f32) TensorError!Tensor {
     if (!x.isContiguous()) return TensorError.NotContiguous;
     if (dst.len != x.numel()) return TensorError.ShapeMismatch;
     const row_len = x.shape[x.rank - 1];
+    if (row_len == 0) return TensorError.ZeroLengthDimension;
     const n_rows = x.numel() / row_len;
     for (0..n_rows) |r| {
         const base = r * row_len;
@@ -128,6 +130,21 @@ pub fn softmax(x: Tensor, dst: []f32) TensorError!Tensor {
         }
     }
     return Tensor.init(dst, x.shape[0..x.rank]);
+}
+
+// acc[r][c] += bias[c]. one number per output column, the same in every row
+pub fn addBias(bias: Tensor, acc: []f32) TensorError!void {
+    if (bias.rank != 1) return TensorError.NotAVector;
+    const row_len = bias.shape[0];
+    if (row_len == 0) return TensorError.ZeroLengthDimension;
+    if (acc.len % row_len != 0) return TensorError.ShapeMismatch;
+    const n_rows = acc.len / row_len;
+    for (0..n_rows) |r| {
+        const base = r * row_len;
+        for (0..row_len) |c| {
+            acc[base + c] += bias.data[c];
+        }
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -666,6 +683,81 @@ test "softmax: guards" {
 
     const tr = try x.transpose();
     try std.testing.expectError(TensorError.NotContiguous, softmax(tr, &dst));
+}
+
+test "addBias: the same bias lands in every row" {
+    // Asymmetric on purpose. A kernel that wrote acc[c] instead of
+    // acc[base + c] would bias row 0 twice and leave row 1 alone; one that
+    // read bias.data[r] would give 11 12 13 / 24 25 26. Both die here.
+    var bbuf = [_]f32{ 10, 20, 30 };
+    const bias = try Tensor.init(&bbuf, &.{3});
+    var acc = [_]f32{ 1, 2, 3, 4, 5, 6 };
+
+    try addBias(bias, &acc);
+    try std.testing.expectEqualSlices(f32, &.{ 11, 22, 33, 14, 25, 36 }, &acc);
+
+    // and the bias itself is read only
+    try std.testing.expectEqualSlices(f32, &.{ 10, 20, 30 }, &bbuf);
+}
+
+test "addBias: it adds into what matmul left behind" {
+    // The op is in place, so the matmul output has to survive. Calling twice
+    // must land on 21 42 63, not back on 11 22 33.
+    var bbuf = [_]f32{ 10, 20, 30 };
+    const bias = try Tensor.init(&bbuf, &.{3});
+    var acc = [_]f32{ 1, 2, 3 };
+
+    try addBias(bias, &acc);
+    try addBias(bias, &acc);
+    try std.testing.expectEqualSlices(f32, &.{ 21, 42, 63 }, &acc);
+}
+
+test "addBias: the row count comes from the bias, not from a shape" {
+    // acc is a bare slice, so row_len is the bias length and the row count
+    // falls out of the division. 12 slots over a bias of 3 is four rows,
+    // whatever rank the caller thinks it has: (4,3), (2,2,3), (1,4,3).
+    var bbuf = [_]f32{ 1, 2, 3 };
+    const bias = try Tensor.init(&bbuf, &.{3});
+    var acc: [12]f32 = @splat(0);
+
+    try addBias(bias, &acc);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3 }, &acc);
+}
+
+test "addBias: guards" {
+    var acc: [6]f32 = @splat(0);
+    var bbuf = [_]f32{ 1, 2, 3 };
+
+    // a matrix is not a bias vector
+    const mat = try Tensor.init(&bbuf, &.{ 1, 3 });
+    try std.testing.expectError(TensorError.NotAVector, addBias(mat, &acc));
+
+    // 6 slots do not divide into rows of 4, so the caller has the wrong bias
+    var wrong = [_]f32{ 1, 2, 3, 4 };
+    const four = try Tensor.init(&wrong, &.{4});
+    try std.testing.expectError(TensorError.ShapeMismatch, addBias(four, &acc));
+
+    // a zero length bias: the modulo below it would trap, not return
+    const empty: []const f32 = &.{};
+    const none = try Tensor.init(empty, &.{0});
+    try std.testing.expectError(TensorError.ZeroLengthDimension, addBias(none, &acc));
+}
+
+test "the row ops refuse a zero length row instead of dividing by it" {
+    // A legal tensor can have a dimension of 0: ZeroDimensions is about rank,
+    // and init only checks that data.len matches the shape product, which is
+    // 0 == 0 here. Every row op divides by that length to find its row count.
+    const empty: []const f32 = &.{};
+    const x = try Tensor.init(empty, &.{ 2, 0 });
+    const vec = try Tensor.init(empty, &.{0});
+    var dst = [_]f32{};
+
+    try std.testing.expectError(
+        TensorError.ZeroLengthDimension,
+        layernorm(x, vec, vec, 1e-5, &dst),
+    );
+    try std.testing.expectError(TensorError.ZeroLengthDimension, softmax(x, &dst));
+    try std.testing.expectError(TensorError.ZeroLengthDimension, addBias(vec, &dst));
 }
 
 test "gelu: the stage 12 to 13 transition, bit exact" {
