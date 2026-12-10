@@ -8,6 +8,9 @@
 
 const std = @import("std");
 const Io = std.Io;
+// the view type, not the format. names stay a parameter, so this file still
+// does not know that wte.weight exists
+const Tensor = @import("tensors.zig").Tensor;
 const Table = std.array_hash_map.String(TensorInfo);
 
 pub const Archive = struct {
@@ -32,6 +35,13 @@ pub const Archive = struct {
         if (info.dtype != .F32) return error.DTypeMismatch;
         const bytes = self.mmap.memory[self.data_start + info.begin ..][0 .. info.end - info.begin];
         return std.mem.bytesAsSlice(f32, bytes);
+    }
+
+    // name -> a shaped view. the shape is read from the same entry as the
+    // data, so a caller cannot pair one tensor's bytes with another's shape
+    pub fn tensor(self: *const Archive, name: []const u8) !Tensor {
+        const info = self.tensors.get(name) orelse return error.NotFound;
+        return Tensor.init(try self.tensorF32(name), info.shape);
     }
 };
 
@@ -473,6 +483,42 @@ test "tensorF32: the returned slice really is under-aligned" {
         "[]align(1) const f32",
         @typeName(@typeInfo(@typeInfo(@TypeOf(Archive.tensorF32)).@"fn".return_type.?).error_union.payload),
     );
+}
+
+test "tensor: the shape comes from the same entry as the bytes" {
+    // The whole point of this helper: there is no way to hand it one tensor's
+    // data and another's shape, which is exactly the mistake two hand-written
+    // lines invite. Tensor.init would catch it, but only as a ShapeMismatch
+    // several lines after the typo.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try writeFixture(&tmp, &path_buf);
+
+    var archive = try open(std.testing.allocator, std.testing.io, path);
+    defer archive.deinit(std.testing.io);
+
+    // a is shape [3], b is shape [2,2], and they share the same file
+    const a = try archive.tensor("a");
+    try std.testing.expectEqual(@as(u8, 1), a.rank);
+    try std.testing.expectEqualSlices(u64, &.{3}, a.shape[0..1]);
+    try std.testing.expectEqual(@as(f32, -2.0), a.at(.{1}));
+
+    const b = try archive.tensor("b");
+    try std.testing.expectEqual(@as(u8, 2), b.rank);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 2 }, b.shape[0..2]);
+    try std.testing.expectEqual(@as(f32, 5.0), b.at(.{ 1, 0 }));
+
+    // and for every tensor in the file, the shape accounts for exactly the
+    // bytes the header reserved. 4 bytes an element, no more, no less.
+    var it = archive.tensors.iterator();
+    while (it.next()) |e| {
+        const t = try archive.tensor(e.key_ptr.*);
+        const span = e.value_ptr.end - e.value_ptr.begin;
+        try std.testing.expectEqual(span, t.numel() * 4);
+    }
+
+    try std.testing.expectError(error.NotFound, archive.tensor("nope"));
 }
 
 test "tensorF32: a missing name and a wrong dtype are different errors" {

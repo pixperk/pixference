@@ -1,8 +1,14 @@
+//! one block of gpt-2, stage by stage, against ref/trace_output.txt.
+//!
+//! a flat script on purpose: when a stage is wrong the one above it is still
+//! on screen. it becomes a forward() with reused buffers at twelve blocks.
+
 const std = @import("std");
 const engine = @import("engine");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    // a bump pointer that never frees. the process is the lifetime
     const arena: std.mem.Allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const print = std.debug.print;
@@ -15,12 +21,15 @@ pub fn main(init: std.process.Init) !void {
 
     const tensor_path = args[1];
 
+    // mmap, not read: the 548 MB is paged in on demand and every tensor below
+    // is a view into it. hence align(1) and const all the way down
     var archive = engine.safetensors.open(arena, io, tensor_path) catch |err| {
         print("opening {s} failed with error {s}\n", .{ tensor_path, @errorName(err) });
         std.process.exit(1);
     };
     defer archive.deinit(io);
 
+    // scaffolding from the parser days, not the model. first thing to delete
     print("file size: {d}\n", .{archive.mmap.memory.len});
     print("header size is {d}\n", .{archive.header.len});
     print("the data buffer size : {d}\n", .{archive.mmap.memory.len - archive.data_start});
@@ -40,25 +49,17 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
+    // proves an under-aligned slice reads correctly off the mmap
     const bias = try archive.tensorF32("h.0.attn.c_attn.bias");
     print("\nh.0.attn.c_attn.bias: len {d}, first3 {d} {d} {d}\n", .{
         bias.len, bias[0], bias[1], bias[2],
     });
 
-    // Build both tables from the shapes in the file's own header, so no
-    // dimension is written down here. GPT-2 medium would need no change.
-    const Tensor = engine.tensors.Tensor;
-    const wte_info = archive.tensors.get("wte.weight") orelse {
-        print("wte.weight is not in this file\n", .{});
-        std.process.exit(1);
-    };
-    const wpe_info = archive.tensors.get("wpe.weight") orelse {
-        print("wpe.weight is not in this file\n", .{});
-        std.process.exit(1);
-    };
-    const wte = try Tensor.init(try archive.tensorF32("wte.weight"), wte_info.shape);
-    const wpe = try Tensor.init(try archive.tensorF32("wpe.weight"), wpe_info.shape);
-    const d = wte.shape[1]; // the residual width, 768. read off the file, never typed
+    // shapes come from the file's header, so no dimension is written down
+    // here. gpt-2 medium would need no change
+    const wte = try archive.tensor("wte.weight");
+    const wpe = try archive.tensor("wpe.weight");
+    const d = wte.shape[1]; // the residual width, 768, off the file
     print("\nwte {any}  wpe {any}  width {d}\n", .{ wte.shape[0..2], wpe.shape[0..2], d });
 
     // token ids off the command line. a tokenizer replaces this later and
@@ -88,25 +89,16 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    // The only numbers in this file typed by hand. They live in config.json,
-    // next to model.safetensors, and parsing it removes all of them. Nothing
-    // here is derivable from the weights: the header gives shapes, and no
-    // shape says how 768 splits into heads.
+    // the only numbers typed by hand. they live in config.json, next to
+    // model.safetensors, and parsing it removes both. not derivable from the
+    // weights: the header gives shapes, and no shape says how d splits
     const n_heads: u64 = 12; // config.json n_head
     const ln_eps: f32 = 1e-5; // config.json layer_norm_epsilon
 
     // stage 1: ln_1(x), each row to mean 0 variance 1 then gamma and beta.
-    // eps stays a caller's argument so ops.zig never has to know a GPT-2 number.
-    const g_info = archive.tensors.get("h.0.ln_1.weight") orelse {
-        print("h.0.ln_1.weight is not in this file\n", .{});
-        std.process.exit(1);
-    };
-    const b_info = archive.tensors.get("h.0.ln_1.bias") orelse {
-        print("h.0.ln_1.bias is not in this file\n", .{});
-        std.process.exit(1);
-    };
-    const ln_1_w = try Tensor.init(try archive.tensorF32("h.0.ln_1.weight"), g_info.shape);
-    const ln_1_b = try Tensor.init(try archive.tensorF32("h.0.ln_1.bias"), b_info.shape);
+    // eps is a caller's argument so ops.zig never learns a gpt-2 number
+    const ln_1_w = try archive.tensor("h.0.ln_1.weight");
+    const ln_1_b = try archive.tensor("h.0.ln_1.bias");
 
     const ln_buf = try arena.alloc(f32, T * d);
     const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, ln_eps, ln_buf) catch |err| {
@@ -125,20 +117,10 @@ pub fn main(init: std.process.Init) !void {
         @as(f64, -0.042636), @as(f64, -0.115150), @as(f64, -0.029298), @as(f64, 0.024539),
     });
 
-    // stage 2: x_ln @ c_attn + bias -> (T, 3d). Conv1D stores (in, out),
-    // so the weight goes in as-is. no transpose.
-    const qkv_weight_info = archive.tensors.get("h.0.attn.c_attn.weight") orelse {
-        print("h.0.attn.c_attn.weight is not in this file\n", .{});
-        std.process.exit(1);
-    };
-
-    const qkv_bias_info = archive.tensors.get("h.0.attn.c_attn.bias") orelse {
-        print("h.0.attn.c_attn.bias is not in this file\n", .{});
-        std.process.exit(1);
-    };
-
-    const c_attn_w = try Tensor.init(try archive.tensorF32("h.0.attn.c_attn.weight"), qkv_weight_info.shape);
-    const c_attn_b = try Tensor.init(try archive.tensorF32("h.0.attn.c_attn.bias"), qkv_bias_info.shape);
+    // stage 2: x_ln @ c_attn + bias -> (T, 3d). conv1d stores (in, out), so
+    // the weight goes in as-is. no transpose, and this is gpt-2's big trap
+    const c_attn_w = try archive.tensor("h.0.attn.c_attn.weight");
+    const c_attn_b = try archive.tensor("h.0.attn.c_attn.bias");
 
     const qkv_buf = try arena.alloc(f32, T * c_attn_w.shape[1]);
     const qkv = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
@@ -166,11 +148,13 @@ pub fn main(init: std.process.Init) !void {
     const probs_buf = try arena.alloc(f32, score_buf.len);
     const attent_out_buf = try arena.alloc(f32, T * d);
 
+    // scores and probs are n_heads*T*T, the only buffers that grow as T^2.
+    // 432 bytes at T=3, 50 MB a block at T=1024. that is why flash exists
     // stages 5 and 6: q.k/sqrt(hd) for every (head, asker, askee), masked
     const scores = try engine.ops.scores(qkv, n_heads, score_buf);
     // stage 7: each asker's row becomes a distribution over the askees
     const probs = try engine.ops.softmax(scores, probs_buf);
-    // stage 8: the weighted sum over v, the 12 heads merged back into (T, d)
+    // stage 8: the weighted sum over v. the heads merge by where they write
     const attent_out = try engine.ops.attnOut(probs, qkv, attent_out_buf);
 
     print("\nstage 5 and 6, q.k scaled + mask   shape {any}, head 0\n", .{scores.shape[0..3]});
@@ -214,4 +198,101 @@ pub fn main(init: std.process.Init) !void {
         qkv.at(.{ 0, 2 * d }),     qkv.at(.{ 0, 2 * d + 1 }),
         qkv.at(.{ 0, 2 * d + 2 }), qkv.at(.{ 0, 2 * d + 3 }),
     });
+
+    // stage 9: attn.c_proj, (d, d). the only op in attention where one head's
+    // output can reach another head's columns. no block structure in it
+    const c_proj_w = try archive.tensor("h.0.attn.c_proj.weight");
+    const c_proj_b = try archive.tensor("h.0.attn.c_proj.bias");
+    const atten_proj_buf = try arena.alloc(f32, T * d);
+    const atten_proj = engine.ops.matmul(attent_out, c_proj_w, atten_proj_buf) catch |err| {
+        print("matmul failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    engine.ops.addBias(c_proj_b, atten_proj_buf) catch |err| {
+        print("addBias failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    try dumpRows("stage 9, attn.c_proj      ", atten_proj, .{ -0.417436, -0.311160, 0.790936, 0.014430 });
+
+    // stage 10: the first residual, in place, so x_buf stops holding stage 0
+    const x_attn = engine.ops.addInto(atten_proj, x_buf) catch |err| {
+        print("addInto failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    try dumpRows("stage 10, x + attn        ", x_attn, .{ -0.487475, -0.606738, 0.869694, 0.066274 });
+
+    // stage 11: ln_2, the mlp branch's own copy. pre-ln, so it reads the
+    // stream and never writes it, which is what keeps 12 blocks trainable
+    const ln_2_w = try archive.tensor("h.0.ln_2.weight");
+    const ln_2_b = try archive.tensor("h.0.ln_2.bias");
+    const ln_2_buf = try arena.alloc(f32, T * d);
+    const x_ln2 = engine.ops.layernorm(x_attn, ln_2_w, ln_2_b, ln_eps, ln_2_buf) catch |err| {
+        print("layernorm failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    try dumpRows("stage 11, ln_2(x)         ", x_ln2, .{ -0.019011, -0.089589, 0.176246, 0.092618 });
+
+    // stage 12: mlp.c_fc widens d to 4d. the 3072 comes off the weight
+    const c_fc_w = try archive.tensor("h.0.mlp.c_fc.weight");
+    const c_fc_b = try archive.tensor("h.0.mlp.c_fc.bias");
+    const hidden = c_fc_w.shape[1];
+    const fc_buf = try arena.alloc(f32, T * hidden);
+    const x_fc = engine.ops.matmul(x_ln2, c_fc_w, fc_buf) catch |err| {
+        print("matmul failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    engine.ops.addBias(c_fc_b, fc_buf) catch |err| {
+        print("addBias failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    try dumpRows("stage 12, c_fc 768->3072  ", x_fc, .{ 0.103917, -2.684440, -3.143158, -2.129766 });
+
+    // stage 13: gelu, elementwise, so the op never looks at the shape
+    const gelu_buf = try arena.alloc(f32, T * hidden);
+    const x_gelu = engine.ops.gelu(x_fc, gelu_buf) catch |err| {
+        print("gelu failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    try dumpRows("stage 13, gelu            ", x_gelu, .{ 0.056259, -0.009278, -0.002272, -0.035135 });
+
+    // stage 14: mlp.c_proj narrows 4d back to d, residual width again
+    const mlp_proj_w = try archive.tensor("h.0.mlp.c_proj.weight");
+    const mlp_proj_b = try archive.tensor("h.0.mlp.c_proj.bias");
+    const mlp_proj_buf = try arena.alloc(f32, T * d);
+    const x_mlp = engine.ops.matmul(x_gelu, mlp_proj_w, mlp_proj_buf) catch |err| {
+        print("matmul failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    engine.ops.addBias(mlp_proj_b, mlp_proj_buf) catch |err| {
+        print("addBias failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    try dumpRows("stage 14, c_proj 3072->768 ", x_mlp, .{ -0.069524, -0.336762, -0.563875, 0.407331 });
+
+    // stage 15: the second residual, and the end of block 0. eleven more
+    // blocks read this and do the same thing to it
+    const x_out = engine.ops.addInto(x_mlp, x_buf) catch |err| {
+        print("addInto failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    try dumpRows("stage 15, x + mlp, BLOCK 0", x_out, .{ -0.556998, -0.943499, 0.305819, 0.473605 });
 }
+
+/// Prints the first four values of every row next to PyTorch's row 0, which is
+/// the only check that matters while the stages are unverified. Matrices only;
+/// the rank 3 score blocks are printed inline with at().
+fn dumpRows(label: []const u8, t: engine.tensors.Tensor, want: [4]f64) !void {
+    const print = std.debug.print;
+    print("\n{s}  shape {any}\n", .{ label, t.shape[0..2] });
+    for (0..t.shape[0]) |i| {
+        const r = try t.row(i);
+        print("  pos {d:2}               {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+            i, r.at(.{0}), r.at(.{1}), r.at(.{2}), r.at(.{3}),
+        });
+    }
+    print("  pytorch row 0        {d:12.6} {d:12.6} {d:12.6} {d:12.6}\n", .{
+        want[0], want[1], want[2], want[3],
+    });
+}
+
