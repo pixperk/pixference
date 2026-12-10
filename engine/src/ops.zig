@@ -22,6 +22,7 @@ pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError
     const d = wte.shape[1];
 
     for (ids, 0..) |id, i| {
+        // the token is looked up by id, the position by where it sits
         const tok = try wte.row(id);
         const pos = try wpe.row(i);
         for (0..d) |c| {
@@ -46,10 +47,12 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     const N = b.shape[1];
     const K = a.shape[1];
 
+    // ikj accumulates into dst, so every slot needs a zero to start from
     @memset(dst, 0);
 
     for (0..M) |i| {
         for (0..K) |k| {
+            // one element of a feeds a whole row of b, so hoist it
             const temp = a.data[i * K + k];
             for (0..N) |j| {
                 dst[i * N + j] += temp * b.data[k * N + j];
@@ -82,10 +85,12 @@ pub fn layernorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: f32, dst: []f32) T
         const base = r * row_len;
         const row = x.data[base..][0..row_len];
 
+        // pass one, the mean. f64 so 768 additions do not drift
         var sum: f64 = 0;
         for (row) |v| sum += v;
         const mu: f32 = @floatCast(sum / dn);
 
+        // pass two. E[x^2]-mu^2 would do it in one, and cancels catastrophically
         sum = 0;
         for (row) |v| {
             const dev = v - mu;
@@ -94,6 +99,7 @@ pub fn layernorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: f32, dst: []f32) T
         // biased: / row_len, not row_len - 1. unbiased gives -0.042610552, pytorch -0.042635925
         const vari = sum / dn;
 
+        // narrow before the write loop: a neon register holds 4 f32 or 2 f64
         const inv: f32 = @floatCast(1 / @sqrt(vari + eps));
 
         for (0..row_len) |c| {
@@ -114,9 +120,10 @@ pub fn softmax(x: Tensor, dst: []f32) TensorError!Tensor {
     for (0..n_rows) |r| {
         const base = r * row_len;
         const row = x.data[base..][0..row_len];
-        // c keeps @exp from overflowing
+        // per row, not global: one max for all rows underflows the low ones to 0/0
         var c = row[0];
         for (row[1..]) |v| c = @max(c, v);
+        // the exponentials live in dst until the second pass divides them
         var sum: f64 = 0;
         for (0..row_len) |j| {
             const exp = @exp(row[j] - c);
@@ -177,8 +184,182 @@ pub fn addInto(src: Tensor, acc: []f32) TensorError!Tensor {
 }
 
 // -------------------------------------------------------------------------
+// attention: not a primitive. knows about heads, the qkv thirds and causality
+// -------------------------------------------------------------------------
+
+// q.k/sqrt(hd) per (head, query, key), masked. one dot product per triple
+//
+// qkv is (T, 3d). one token's row, gpt-2: d = 768, hd = 64, row = 2304
+//   [ q: h0 h1 .. h11 ][ k: h0 .. h11 ][ v: h0 .. h11 ]
+//   0               768              1536            2304
+//
+// every base below skips whole units: rows of row, thirds of d, stripes of hd
+// t2 is last because softmax normalises the last dimension: one row per asker
+pub fn scores(qkv: Tensor, n_heads: u64, dst: []f32) TensorError!Tensor {
+    if (qkv.rank != 2) return TensorError.NotAMatrix;
+    if (!qkv.isContiguous()) return TensorError.NotContiguous;
+    if (n_heads == 0) return TensorError.ZeroLengthDimension;
+    const T = qkv.shape[0];
+    const row = qkv.shape[1];
+    if (row % 3 != 0) return TensorError.ShapeMismatch;
+    const d = row / 3;
+    if (d % n_heads != 0) return TensorError.ShapeMismatch;
+    const hd = d / n_heads;
+    const hdf: f32 = @floatFromInt(hd);
+    const scale: f32 = 1 / @sqrt(hdf);
+    if (dst.len != n_heads * T * T) return TensorError.ShapeMismatch;
+
+    for (0..n_heads) |h| { //which head
+        for (0..T) |t| { //which token is asking
+            // the asker's query: t whole rows, then h stripes of hd
+            const q_base = t * row + h * hd;
+            for (0..T) |t2| { //about which token
+                // (n_heads,T,T): h whole tables of T*T, then t rows of T
+                const out = h * T * T + t * T + t2;
+                // the askee is in the future. -inf, which softmax makes 0
+                if (t2 > t) {
+                    dst[out] = -std.math.inf(f32);
+                    continue;
+                }
+                // the askee's key: same walk, and the +d steps past all of q
+                const k_base = t2 * row + d + h * hd;
+                var sum: f32 = 0;
+                for (0..hd) |i| sum += qkv.data[q_base + i] * qkv.data[k_base + i];
+                dst[out] = sum * scale;
+            }
+        }
+    }
+    return Tensor.init(dst, &.{ n_heads, T, T });
+}
+
+// -------------------------------------------------------------------------
 // tests
 // -------------------------------------------------------------------------
+
+test "scores: agrees with torch, two heads of two" {
+    // qkv is 1..36 as (3, 12): T=3, d=4, two heads of 2. Nothing is symmetric,
+    // so a swapped q/k offset or a wrong head stripe moves every number.
+    // approxEq rather than exact: the kernel multiplies by 1/sqrt(hd) where
+    // torch divides by sqrt(hd), which is one ulp apart.
+    var buf: [36]f32 = undefined;
+    for (&buf, 1..) |*p, i| p.* = @floatFromInt(i);
+    const qkv = try Tensor.init(&buf, &.{ 3, 12 });
+
+    var dst: [18]f32 = undefined;
+    const s = try scores(qkv, 2, &dst);
+    try std.testing.expectEqual(@as(u8, 3), s.rank);
+    try std.testing.expectEqual([4]u64{ 2, 3, 3, 1 }, s.shape);
+
+    const ninf = -std.math.inf(f32);
+    const want = [18]f32{
+        12.020816,  ninf,       ninf,
+        105.35891,  334.461517, ninf,
+        198.697006, 631.44635,  1064.195679,
+        37.476662,  ninf,       ninf,
+        164.75589,  427.799622, ninf,
+        292.035095, 758.725586, 1225.416016,
+    };
+    for (want, dst) |w, got| {
+        if (std.math.isNegativeInf(w)) {
+            try std.testing.expect(std.math.isNegativeInf(got));
+        } else {
+            try std.testing.expectApproxEqRel(w, got, 1e-6);
+        }
+    }
+}
+
+test "scores: the scale is 1/sqrt(hd), exactly" {
+    // hd = 4 makes the scale 0.5, which is exact in f32, so this needs no
+    // tolerance at all. q and k are chosen to give 1, 0 and 2 before scaling.
+    var buf = [_]f32{
+        1, 2, 3, 4, 1, 0, 0, 0, 0, 0, 0, 0, // token 0: q, k, v
+        0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, // token 1
+    };
+    const qkv = try Tensor.init(&buf, &.{ 2, 12 });
+
+    var dst: [4]f32 = undefined;
+    _ = try scores(qkv, 1, &dst);
+
+    try std.testing.expectEqual(@as(f32, 0.5), dst[0]); // 1 * 0.5
+    try std.testing.expect(std.math.isNegativeInf(dst[1]));
+    try std.testing.expectEqual(@as(f32, 0), dst[2]); // 0 * 0.5
+    try std.testing.expectEqual(@as(f32, 1), dst[3]); // 2 * 0.5
+}
+
+test "scores: a head only reads its own stripe" {
+    // Head 0's q and k are nonzero, head 1's are all zero. If the h * hd
+    // offset were dropped, head 1 would come out with head 0's numbers.
+    var buf = [_]f32{
+        1, 1, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, // token 0
+        1, 1, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, // token 1
+    };
+    const qkv = try Tensor.init(&buf, &.{ 2, 12 });
+
+    var dst: [8]f32 = undefined;
+    _ = try scores(qkv, 2, &dst);
+
+    const four_scaled: f32 = 4.0 / @sqrt(@as(f32, 2));
+    try std.testing.expectEqual(four_scaled, dst[0]); // head 0
+    try std.testing.expectEqual(four_scaled, dst[2]);
+    try std.testing.expectEqual(four_scaled, dst[3]);
+    try std.testing.expectEqual(@as(f32, 0), dst[4]); // head 1, all zeros
+    try std.testing.expectEqual(@as(f32, 0), dst[6]);
+    try std.testing.expectEqual(@as(f32, 0), dst[7]);
+}
+
+test "scores: the mask is exactly the upper triangle" {
+    // Six tokens, three heads: 108 entries, of which 45 should be -inf and
+    // 63 finite. A tril/triu mixup or an off-by-one on t2 > t shows up as a
+    // different count.
+    var buf: [6 * 18]f32 = undefined;
+    for (&buf, 1..) |*p, i| p.* = @floatFromInt(i % 7);
+    const qkv = try Tensor.init(&buf, &.{ 6, 18 });
+
+    var dst: [3 * 36]f32 = undefined;
+    _ = try scores(qkv, 3, &dst);
+
+    var masked: usize = 0;
+    for (0..3) |h| {
+        for (0..6) |t| {
+            for (0..6) |t2| {
+                const v = dst[h * 36 + t * 6 + t2];
+                if (t2 > t) {
+                    try std.testing.expect(std.math.isNegativeInf(v));
+                    masked += 1;
+                } else {
+                    try std.testing.expect(!std.math.isInf(v) and !std.math.isNan(v));
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 45), masked);
+}
+
+test "scores: guards" {
+    var buf: [36]f32 = undefined;
+    for (&buf, 1..) |*p, i| p.* = @floatFromInt(i);
+    var dst: [18]f32 = undefined;
+
+    const qkv = try Tensor.init(&buf, &.{ 3, 12 });
+    try std.testing.expectError(TensorError.ZeroLengthDimension, scores(qkv, 0, &dst));
+
+    // 4 columns of q do not split into 5 heads of anything
+    try std.testing.expectError(TensorError.ShapeMismatch, scores(qkv, 5, &dst));
+
+    // 18 columns in a row is not a q, k, v triple of equal widths
+    const not_three = try Tensor.init(&buf, &.{ 2, 18 });
+    try std.testing.expectError(TensorError.ShapeMismatch, scores(not_three, 5, &dst));
+
+    // dst has to hold n_heads * T * T
+    var tiny: [4]f32 = undefined;
+    try std.testing.expectError(TensorError.ShapeMismatch, scores(qkv, 2, &tiny));
+
+    // rank and contiguity, same as everywhere else
+    const vec = try Tensor.init(&buf, &.{36});
+    try std.testing.expectError(TensorError.NotAMatrix, scores(vec, 1, &dst));
+    const tr = try qkv.transpose();
+    try std.testing.expectError(TensorError.NotContiguous, scores(tr, 1, &dst));
+}
 
 test "embed: one row per token, hand checkable" {
     // Four values per row makes the arithmetic obvious on sight, and the two
