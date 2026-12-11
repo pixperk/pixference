@@ -31,7 +31,16 @@ pub const Sampler = struct {
 
         if (self.temperature == 0) return try ops.argmax(logits);
 
-        _ = try ops.softmax(logits, self.probs);
+        const N = self.probs.len;
+
+        const inv = 1 / self.temperature;
+        for (0..N) |i| {
+            self.probs[i] = logits.data[i] * inv;
+        }
+
+        const scaled = try Tensor.init(self.probs, &.{N});
+
+        _ = try ops.softmax(scaled, self.probs);
 
         const dart = self.rng.random().float(f32);
         var cdf: f32 = 0;
