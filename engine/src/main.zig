@@ -13,13 +13,13 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const print = std.debug.print;
 
-    if (args.len < 3) {
-        print("usage: engine <path to model.safetensors> <token id> [token id ...]\n", .{});
-        print("  e.g. engine $PIX_WEIGHTS 1169 3797 3332     (\"the cat sat\")\n", .{});
-        std.process.exit(1);
-    }
+    if (args.len < 3) usage();
 
     const tensor_path = args[1];
+    const opt = try parseArgs(arena, args);
+    print("seed {d}  temperature {d:.2}  top-k {d}  top-p {d:.2}  max-new {d}\n", .{
+        opt.seed, opt.temperature, opt.top_k, opt.top_p, opt.max_new,
+    });
 
     // mmap, not read: the 548 MB is paged in on demand and every tensor below
     // is a view into it. hence align(1) and const all the way down
@@ -62,23 +62,22 @@ pub fn main(init: std.process.Init) !void {
     const d = wte.shape[1]; // the residual width, 768, off the file
     print("\nwte {any}  wpe {any}  width {d}\n", .{ wte.shape[0..2], wpe.shape[0..2], d });
 
-    // token ids off the command line. a tokenizer replaces this later and
-    // nothing else has to change.
-    const prompt_len = args.len - 2;
-    const max_new: usize = 32;
-    const max_T = prompt_len + max_new; // what the buffers are sized by
+    // token ids off the command line. a tokenizer replaces parseArgs's number
+    // reading later and nothing else has to change.
+    const prompt_len = opt.n_prompt;
+    const max_T = prompt_len + opt.max_new; // what the buffers are sized by
     var T = prompt_len; // how many tokens are real right now
-    const ids = try arena.alloc(u64, prompt_len + max_new);
-    for (args[2..], 0..) |arg, i| {
-        ids[i] = std.fmt.parseInt(u64, arg, 10) catch |err| {
-            print("argument {d}, {s}, is not a token id: {s}\n", .{ i + 2, arg, @errorName(err) });
-            std.process.exit(1);
-        };
-    }
+    const ids = opt.ids;
 
-    const seed: u64 = 42;
-    const temperature: f32 = 1.0;
-    var smp = try engine.sampler.Sampler.init(arena, wte.shape[0], seed, temperature);
+    var smp = try engine.sampler.Sampler.init(
+        arena,
+        wte.shape[0],
+        opt.seed,
+        opt.temperature,
+        opt.top_k,
+        opt.top_p,
+    );
+    defer smp.deinit(arena);
 
     // stage 0: wte[id] + wpe[pos] -> the residual stream, (T, d)
     const x_pool = try arena.alloc(f32, max_T * d);
@@ -260,6 +259,93 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 const Tensor = engine.tensors.Tensor;
+
+// defaults are roughly the common api ones. temperature 0 is greedy and
+// reproduces ref/greedy.py exactly; top-k 0 and top-p 1 each turn that cut off
+const Opts = struct {
+    temperature: f32 = 1.0,
+    top_k: usize = 40,
+    top_p: f32 = 0.95,
+    seed: u64 = 42,
+    max_new: usize = 32,
+    ids: []u64 = &.{}, // the prompt, then room for max_new more
+    n_prompt: usize = 0,
+};
+
+fn usage() noreturn {
+    const print = std.debug.print;
+    print("usage: engine <model.safetensors> [options] <token id> [token id ...]\n\n", .{});
+    print("  --temp F      sampling temperature, 0 is greedy     (default 1.0)\n", .{});
+    print("  --top-k N     keep the N most likely, 0 is off      (default 40)\n", .{});
+    print("  --top-p F     keep the smallest set summing to F    (default 0.95)\n", .{});
+    print("  --seed N      rng seed, so a run can be repeated    (default 42)\n", .{});
+    print("  --max-new N   how many tokens to generate           (default 32)\n\n", .{});
+    print("  engine $PIX_WEIGHTS --temp 0 1169 3797 3332    (\"the cat sat\", greedy)\n", .{});
+    std.process.exit(1);
+}
+
+// two passes: the first reads the flags and counts the bare numbers, because
+// the ids buffer is sized by n_prompt + max_new and max_new is itself a flag.
+fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
+    const print = std.debug.print;
+    var o = Opts{};
+
+    var i: usize = 2;
+    while (i < args.len) {
+        const a = args[i];
+        if (!std.mem.startsWith(u8, a, "--")) {
+            o.n_prompt += 1;
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= args.len) {
+            print("{s} needs a value\n\n", .{a});
+            usage();
+        }
+        const v = args[i + 1];
+        if (std.mem.eql(u8, a, "--temp")) {
+            o.temperature = std.fmt.parseFloat(f32, v) catch usage();
+        } else if (std.mem.eql(u8, a, "--top-k")) {
+            o.top_k = std.fmt.parseInt(usize, v, 10) catch usage();
+        } else if (std.mem.eql(u8, a, "--top-p")) {
+            o.top_p = std.fmt.parseFloat(f32, v) catch usage();
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            o.seed = std.fmt.parseInt(u64, v, 10) catch usage();
+        } else if (std.mem.eql(u8, a, "--max-new")) {
+            o.max_new = std.fmt.parseInt(usize, v, 10) catch usage();
+        } else {
+            print("unknown option {s}\n\n", .{a});
+            usage();
+        }
+        i += 2;
+    }
+
+    if (o.n_prompt == 0) {
+        print("no token ids given\n\n", .{});
+        usage();
+    }
+    if (o.max_new == 0) {
+        print("--max-new must be at least 1\n\n", .{});
+        usage();
+    }
+
+    o.ids = try gpa.alloc(u64, o.n_prompt + o.max_new);
+    var n: usize = 0;
+    i = 2;
+    while (i < args.len) {
+        if (std.mem.startsWith(u8, args[i], "--")) {
+            i += 2;
+            continue;
+        }
+        o.ids[n] = std.fmt.parseInt(u64, args[i], 10) catch |err| {
+            print("{s} is not a token id: {s}\n\n", .{ args[i], @errorName(err) });
+            usage();
+        };
+        n += 1;
+        i += 1;
+    }
+    return o;
+}
 fn blockTensor(archive: *const engine.safetensors.Archive, layer: u64, suffix: []const u8) !Tensor {
     var buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, "h.{d}.{s}", .{ layer, suffix });

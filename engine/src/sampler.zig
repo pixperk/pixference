@@ -1,30 +1,35 @@
 const std = @import("std");
-const Io = std.Io;
 const tensors = @import("tensors.zig");
 const Tensor = tensors.Tensor;
 const TensorError = tensors.TensorError;
 const ops = @import("ops.zig");
 
+// logits -> /tau -> softmax -> crop -> sort -> top-k -> top-p -> dart.
+// the rng has to survive between calls, so this is a struct and not an op
 pub const Sampler = struct {
     rng: std.Random.DefaultPrng,
-    probs: []f32, //vocab size
+    probs: []f32, // vocab size
     temperature: f32,
+    top_k: usize, // 0 = off
+    top_p: f32, // >= 1 = off
+    probindex: []ProbIndex,
 
-    pub fn init(gpa: std.mem.Allocator, vocab_size: usize, seed: u64, temp: f32) !Sampler {
+    // owns two vocab-sized buffers. temp 0 is greedy, top_k 0 and top_p 1 are off
+    pub fn init(gpa: std.mem.Allocator, vocab_size: usize, seed: u64, temp: f32, top_k: usize, top_p: f32) !Sampler {
         const probs_buf = try gpa.alloc(f32, vocab_size);
+        const probindex_buf = try gpa.alloc(ProbIndex, vocab_size);
 
         const rng = std.Random.DefaultPrng.init(seed);
-        return Sampler{
-            .rng = rng,
-            .probs = probs_buf,
-            .temperature = temp,
-        };
+        return Sampler{ .rng = rng, .probs = probs_buf, .temperature = temp, .top_k = top_k, .top_p = top_p, .probindex = probindex_buf };
     }
 
+    // the allocator comes back in, the struct never stores one
     pub fn deinit(self: *Sampler, gpa: std.mem.Allocator) void {
+        gpa.free(self.probindex);
         gpa.free(self.probs);
     }
 
+    // one row of logits in, one token id out
     pub fn sample(self: *Sampler, logits: Tensor) !u64 {
         if (logits.rank != 1) return TensorError.NotAVector;
         if (self.probs.len != logits.shape[0]) return TensorError.ShapeMismatch;
@@ -39,19 +44,54 @@ pub const Sampler = struct {
         }
 
         const scaled = try Tensor.init(self.probs, &.{N});
-
         _ = try ops.softmax(scaled, self.probs);
 
-        const dart = self.rng.random().float(f32);
-        var cdf: f32 = 0;
-        for (self.probs, 0..) |prob, i| {
-            cdf += prob;
-            if (dart < cdf) return i;
+        // values smaller than (1 - top_p) / (n - 1) cannot be part of the result,
+        // so crop them out as candidates before sorting
+        const n_minus_1: f32 = @floatFromInt(N - 1);
+        const cutoff: f32 = (1 - self.top_p) / n_minus_1;
+
+        var n0: u64 = 0;
+        for (0..N) |i| {
+            if (self.probs[i] >= cutoff) {
+                self.probindex[n0] = .{ .prob = self.probs[i], .index = @intCast(i) };
+                n0 += 1;
+            }
+        }
+        // [0..n0] only. past n0 is the last call's leftovers
+        if (self.top_k != 0 or self.top_p < 1) std.mem.sortUnstable(ProbIndex, self.probindex[0..n0], {}, biggerProbFirst);
+        if (self.top_k > 0 and self.top_k < n0) n0 = self.top_k;
+        var cum: f32 = 0;
+        for (self.probindex[0..n0], 0..) |prob, i| {
+            cum += prob.prob;
+            if (cum > self.top_p) {
+                n0 = i + 1;
+                break;
+            }
         }
 
-        return self.probs.len - 1;
+        // the survivors sum to cum, so scale the dart instead of renormalising
+        const dart = (self.rng.random().float(f32)) * cum;
+        var cdf: f32 = 0;
+        for (self.probindex[0..n0]) |prob| {
+            cdf += prob.prob;
+            if (dart < cdf) return prob.index;
+        }
+
+        return self.probindex[n0 - 1].index; // in case of rounding errors
     }
 };
+
+// the index has to travel with the probability: sorting moves everything
+const ProbIndex = struct {
+    prob: f32,
+    index: u32,
+};
+
+// descending, so > and not <
+fn biggerProbFirst(_: void, a: ProbIndex, b: ProbIndex) bool {
+    return a.prob > b.prob;
+}
 
 // -------------------------------------------------------------------------
 // tests
@@ -72,7 +112,7 @@ fn rowOf(buf: []f32) !Tensor {
 }
 
 test "sample: temperature 0 is argmax, and it never varies" {
-    var smp = try Sampler.init(testing.allocator, 4, 42, 0.0);
+    var smp = try Sampler.init(testing.allocator, 4, 42, 0.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
 
     var logits = [_]f32{ -3.5, 0.25, 9.0, 0.5 };
@@ -83,7 +123,7 @@ test "sample: temperature 0 is argmax, and it never varies" {
 test "sample: a token holding all the mass is always the one picked" {
     // degenerate: softmax of this is about {0, 1, 0, 0}, so there is only one
     // answer the dart can give, whatever the coin says
-    var smp = try Sampler.init(testing.allocator, 4, 7, 1.0);
+    var smp = try Sampler.init(testing.allocator, 4, 7, 1.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
 
     var logits = [_]f32{ -100, 0, -100, -100 };
@@ -94,7 +134,7 @@ test "sample: a token holding all the mass is always the one picked" {
 test "sample: the dart lands in proportion to the probabilities" {
     // statistical. equal logits means 25% each, so a cdf walk that is off by
     // one slot, or compares the wrong way round, skews the counts immediately
-    var smp = try Sampler.init(testing.allocator, 4, 1234, 1.0);
+    var smp = try Sampler.init(testing.allocator, 4, 1234, 1.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
 
     var logits = [_]f32{ 0, 0, 0, 0 };
@@ -113,7 +153,7 @@ test "sample: the dart lands in proportion to the probabilities" {
 test "sample: an uneven distribution comes out uneven, in the right order" {
     // softmax{2,1,0} is about {0.665, 0.245, 0.090}. the shape of the answer
     // has to survive the walk, not just the total
-    var smp = try Sampler.init(testing.allocator, 3, 99, 1.0);
+    var smp = try Sampler.init(testing.allocator, 3, 99, 1.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
 
     var logits = [_]f32{ 2, 1, 0 };
@@ -134,16 +174,16 @@ test "sample: the same seed replays, a different seed does not" {
     const row = try rowOf(&logits);
 
     var first: [12]u64 = undefined;
-    var a = try Sampler.init(testing.allocator, 5, 42, 1.0);
+    var a = try Sampler.init(testing.allocator, 5, 42, 1.0, 0, 1.0);
     defer a.deinit(testing.allocator);
     for (&first) |*slot| slot.* = try a.sample(row);
 
-    var b = try Sampler.init(testing.allocator, 5, 42, 1.0);
+    var b = try Sampler.init(testing.allocator, 5, 42, 1.0, 0, 1.0);
     defer b.deinit(testing.allocator);
     for (first) |want| try testing.expectEqual(want, try b.sample(row));
 
     // and a different seed has to diverge somewhere in twelve draws
-    var c = try Sampler.init(testing.allocator, 5, 43, 1.0);
+    var c = try Sampler.init(testing.allocator, 5, 43, 1.0, 0, 1.0);
     defer c.deinit(testing.allocator);
     var same = true;
     for (first) |want| {
@@ -155,7 +195,7 @@ test "sample: the same seed replays, a different seed does not" {
 test "sample: the rng advances, so one sampler does not repeat itself" {
     // a value receiver instead of *Sampler would copy the state, advance the
     // copy and throw it away. this is the test that would catch that
-    var smp = try Sampler.init(testing.allocator, 5, 5, 1.0);
+    var smp = try Sampler.init(testing.allocator, 5, 5, 1.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
 
     var logits = [_]f32{ 0, 0, 0, 0, 0 };
@@ -172,9 +212,9 @@ test "sample: low temperature sharpens, high temperature flattens" {
     var logits = [_]f32{ 3, 2, 1, 0 };
     const row = try rowOf(&logits);
 
-    var cold = try Sampler.init(testing.allocator, 4, 2024, 0.25);
+    var cold = try Sampler.init(testing.allocator, 4, 2024, 0.25, 0, 1.0);
     defer cold.deinit(testing.allocator);
-    var hot = try Sampler.init(testing.allocator, 4, 2024, 4.0);
+    var hot = try Sampler.init(testing.allocator, 4, 2024, 4.0, 0, 1.0);
     defer hot.deinit(testing.allocator);
 
     var cold_top: u32 = 0;
@@ -190,7 +230,7 @@ test "sample: low temperature sharpens, high temperature flattens" {
 }
 
 test "sample: guards" {
-    var smp = try Sampler.init(testing.allocator, 4, 1, 1.0);
+    var smp = try Sampler.init(testing.allocator, 4, 1, 1.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
 
     var four = [_]f32{ 1, 2, 3, 4 };
@@ -206,7 +246,7 @@ test "sample: guards" {
 test "init: the scratch is the vocabulary size, and deinit frees it" {
     // std.testing.allocator fails the test on a leak, so deinit is checked
     // by this test existing at all
-    var smp = try Sampler.init(testing.allocator, 50257, 0, 1.0);
+    var smp = try Sampler.init(testing.allocator, 50257, 0, 1.0, 0, 1.0);
     defer smp.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 50257), smp.probs.len);
     try testing.expectEqual(@as(f32, 1.0), smp.temperature);
