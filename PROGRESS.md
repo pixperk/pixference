@@ -312,3 +312,54 @@ stop if  T == max_T        the budget. the only one that fires today
 stop if  next == 50256     <|endoftext|>, the model saying it is done
 ```
 
+### 3. temperature
+
+- temperature decides how random the next token would be. for example, if the
+  temperature is 0, we just do argmax. argmax has a deterministic answer for
+  what the next token would be, because it picks the one which has the highest
+  value.
+
+$$p_i = \frac{e^{\ell_i/\tau}}{\sum_j e^{\ell_j/\tau}}$$
+
+the divide lands on the logits, before the exponential. dividing the
+probabilities instead does nothing at all, because the tau cancels:
+
+$$\frac{p_i/\tau}{\sum_j p_j/\tau} = \frac{p_i}{\sum_j p_j} = p_i$$
+
+```
+gpt-2's real logits after 'the cat sat', softmaxed at each tau
+
+  tau     ' on'     ' in'   ' down'  ' there'     ' up'      tail
+  0.1    0.9988    0.0012    0.0000    0.0000    0.0000    0.0000
+  0.5    0.6665    0.1743    0.0626    0.0291    0.0188    0.0487
+  1.0    0.2599    0.1329    0.0797    0.0543    0.0437    0.4295
+  2.0    0.0195    0.0140    0.0108    0.0089    0.0080    0.9387
+  5.0    0.0005    0.0004    0.0004    0.0004    0.0003    0.9980
+
+tau -> 0 is argmax, tau -> infinity is uniform over all 50257. so the
+greedy branch is the limit, not a special case bolted on the side.
+```
+
+```
+same prompt, same engine, 32 tokens, seed 42
+
+greedy    the cat sat on the floor, and the cat was sitting on the floor.
+          "I'm not sure what happened, but I think it was a cat that was
+
+tau 1.0   the cat sat firmly on his haunches as the terrified 'disturbances'
+          of the imagination had thawed at the encounter soaks into the
+          simple smileys by the nurse
+```
+
+```
+three ways to test a function that answers differently every call
+
+  degenerate   one token holds all the mass, so only one answer is possible
+  fixed seed   same seed replays exactly. catches regressions, not shapes
+  statistical  40,000 draws, check the counts against the probabilities
+
+9 mutations, 7 caught. the statistical tests caught the broken cdf, both
+temperature bugs and the value-receiver copy. no fixed-seed test could
+have caught any of those: a wrong sampler still replays consistently.
+```
+
