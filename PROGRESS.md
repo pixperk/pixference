@@ -241,3 +241,41 @@ wte is (50257, 768), so one logit is x_final dotted with that token's own row.
 **completed:** gelu, addInto, softmax, addBias, scores, attnOut, matmulT,
 config.zig. the whole forward pass, twelve blocks, matching pytorch to 7e-6 at
 the logits, and the first token predicted: 'the cat sat' -> ' on'. 82 tests.
+
+## 2026-12-11
+
+### 1. argmax jams, the die does not
+
+- the argmax always gives the deterministic answer, and that's why it jams. but
+  with the die, we get a weighted answer every time, because we accumulate
+  every probability and throw a dart on it like it's a target, and whichever
+  takes the biggest area is most likely to come up next. so that's why it
+  doesn't jam every time.
+
+```
+four possible next words after 'the cat sat', and their probabilities
+
+      ' on'          ' in'      ' down'  ' up'
+ |---------------|---------|------|----|
+ 0              0.50     0.75   0.90   1.0
+
+ r = 0.07  -> ' on'      r = 0.88  -> ' down'
+ r = 0.63  -> ' in'      r = 0.94  -> ' up'
+
+ argmax   0.50 means "yes"
+ the die  0.50 means "half the time"
+```
+
+```
+greedy on 'My name is', gpt-2 124M. p is the model's own confidence
+in the token argmax just picked
+
+  0  ' John'  0.011      7  ' God'  0.101     14  ' God'  0.279
+  1  '.'      0.048      8  '.'     0.434     19  ' man'  0.668
+  2  ' I'     0.612     12  ' man'  0.114     20  ' of'   0.909
+  5  ' man'   0.016     13  ' of'   0.717     21  ' God'  0.919
+
+step 0 committed to a token the model gave 1.1% to.
+' man' went 0.016 -> 0.114 -> 0.668 as the phrase repeated: the loop
+feeds itself.
+```

@@ -307,6 +307,29 @@ pub fn attnOut(probs: Tensor, qkv: Tensor, dst: []f32) TensorError!Tensor {
 }
 
 // -------------------------------------------------------------------------
+// sampling: a row goes in, an index comes out. the index is the token id
+// -------------------------------------------------------------------------
+
+// the position of the largest value, not the value. ties go to the lowest
+// index, which is what torch.argmax does
+pub fn argmax(row: Tensor) TensorError!u64 {
+    if (row.rank != 1) return TensorError.NotAVector;
+    if (row.shape[0] == 0) return TensorError.ZeroLengthDimension;
+    if (!row.isContiguous()) return TensorError.NotContiguous;
+    const n = row.numel();
+    var arg_best: u64 = 0;
+    var best: f32 = row.data[0];
+    for (1..n) |j| {
+        if (row.data[j] > best) {
+            best = row.data[j];
+            arg_best = j;
+        }
+    }
+
+    return arg_best;
+}
+
+// -------------------------------------------------------------------------
 // tests
 // -------------------------------------------------------------------------
 
@@ -900,6 +923,89 @@ test "matmulT: rejects bad operands" {
 
     var small: [4]f32 = undefined;
     try std.testing.expectError(TensorError.ShapeMismatch, matmulT(a, b, &small));
+}
+
+test "argmax: the index, not the value" {
+    var buf = [_]f32{ 3.1, 9.7, 2.0, 5.4 };
+    const row = try Tensor.init(&buf, &.{4});
+    try std.testing.expectEqual(@as(u64, 1), try argmax(row));
+}
+
+test "argmax: every logit is negative, which is the only kind there is" {
+    // gpt-2's real logits after 'the cat sat'. nothing here is above zero, so
+    // an incumbent seeded with 0 instead of row.data[0] beats the whole row
+    // and the function always answers 0.
+    var buf = [_]f32{ -99.21, -90.13, -91.32, -90.80, -94.40 };
+    const row = try Tensor.init(&buf, &.{5});
+    try std.testing.expectEqual(@as(u64, 1), try argmax(row));
+}
+
+test "argmax: a tie goes to the lowest index, like pytorch" {
+    // > and not >=. with >= the incumbent is replaced by every equal value
+    // and the answer walks to the end of the row.
+    var all_same = [_]f32{ 7, 7, 7, 7 };
+    const flat = try Tensor.init(&all_same, &.{4});
+    try std.testing.expectEqual(@as(u64, 0), try argmax(flat));
+
+    var two_peaks = [_]f32{ 1, 8, 3, 8, 2 };
+    const tied = try Tensor.init(&two_peaks, &.{5});
+    try std.testing.expectEqual(@as(u64, 1), try argmax(tied));
+}
+
+test "argmax: the maximum at either end of the row" {
+    // the loop runs 1..n. one off at the top misses the last slot, and
+    // forgetting the incumbent at index 0 misses the first.
+    var at_end = [_]f32{ 1, 2, 3, 99 };
+    try std.testing.expectEqual(@as(u64, 3), try argmax(try Tensor.init(&at_end, &.{4})));
+
+    var at_start = [_]f32{ 99, 2, 3, 1 };
+    try std.testing.expectEqual(@as(u64, 0), try argmax(try Tensor.init(&at_start, &.{4})));
+
+    var alone = [_]f32{42};
+    try std.testing.expectEqual(@as(u64, 0), try argmax(try Tensor.init(&alone, &.{1})));
+}
+
+test "argmax: a smaller value after the maximum does not steal it" {
+    // if the loop moves arg_best without moving best, every later value is
+    // still compared against data[0] and the last one above it wins.
+    var buf = [_]f32{ 1, 50, 3, 4 };
+    const row = try Tensor.init(&buf, &.{4});
+    try std.testing.expectEqual(@as(u64, 1), try argmax(row));
+}
+
+test "argmax: a nan never wins, and at index 0 it takes the row with it" {
+    // every comparison against nan is false, so nan is skipped silently.
+    // pinned because a nan in the logits means something upstream exploded
+    // and this op will not say so.
+    const nan = std.math.nan(f32);
+    var late = [_]f32{ 1, nan, 5, 2 };
+    try std.testing.expectEqual(@as(u64, 2), try argmax(try Tensor.init(&late, &.{4})));
+
+    // nan is the incumbent, nothing can beat it, so the answer is 0
+    var first = [_]f32{ nan, 1, 5, 2 };
+    try std.testing.expectEqual(@as(u64, 0), try argmax(try Tensor.init(&first, &.{4})));
+}
+
+test "argmax: guards" {
+    // rank, then length, then contiguity: a test reaches guard N by
+    // satisfying 1 through N-1
+    var buf = [_]f32{ 1, 2, 3, 4 };
+
+    const matrix = try Tensor.init(&buf, &.{ 2, 2 });
+    try std.testing.expectError(TensorError.NotAVector, argmax(matrix));
+
+    var nothing = [_]f32{};
+    const empty = try Tensor.init(&nothing, &.{0});
+    try std.testing.expectError(TensorError.ZeroLengthDimension, argmax(empty));
+
+    // rank 1 with a stride of 2: every other element, so data is not a row
+    const strided = Tensor{
+        .data = &buf,
+        .shape = .{ 2, 1, 1, 1 },
+        .strides = .{ 2, 0, 0, 0 },
+        .rank = 1,
+    };
+    try std.testing.expectError(TensorError.NotContiguous, argmax(strided));
 }
 
 test "layernorm: hand checkable, and each row stands alone" {
