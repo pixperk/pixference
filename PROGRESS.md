@@ -363,3 +363,119 @@ temperature bugs and the value-receiver copy. no fixed-seed test could
 have caught any of those: a wrong sampler still replays consistently.
 ```
 
+**completed:** argmax, the generation loop, last-row-only logits (13.3s to
+4.5s for 32 tokens), eos from config, and sampler.zig: xoshiro, the cdf walk,
+temperature, and greedy as the tau=0 limit. 32 greedy tokens identical to
+pytorch. 98 tests.
+
+## 2026-12-12
+
+### 1. why temperature is not enough
+
+- temperature is a dial for how random the next token would be. there can be
+  two situations: one where one of the tokens has a legitimately higher
+  probability, and one where the probabilities are almost equal. we would want
+  to keep temperature low in the first and not in the second.
+- but we can't have different temperatures for different scenarios, because we
+  do not know in advance.
+- so we use top-k for picking the top probabilities, and top-p for picking the
+  probabilities that sum to a certain probability.
+
+```
+five candidates, two moments
+
+A. the model is sure        0.95  0.02  0.01  0.01  0.01
+B. the model has no idea    0.21  0.20  0.20  0.20  0.19
+
+temperature rescales both the same way, so there is no value that is
+right for both: low enough for B jams A, high enough for A ruins B.
+
+top-k = 2    A: 0.95 0.02 | rest        right one kept, junk gone
+             B: 0.21 0.20 | rest        threw away three fine options
+
+top-p = 0.9  A: 0.95 | rest             one token covers 95%, keeps 1
+             B: 0.21 0.20 0.20 0.20 |   needs four to reach 90%, keeps 4
+```
+
+```
+how many tokens it takes to reach 90% of the belief, gpt-2 124M
+
+prompt                              top1   k for p=0.9   top token
+'The capital of France is Par'     0.748            10   'c'
+'the cat sat'                      0.260            76   ' on'
+'2 + 2 ='                          0.102          1171   ' 3'
+'My name is'                       0.011          2952   ' John'
+'I think the best thing about'     0.193          3831   ' this'
+
+10 against 3831, a 380x range, in the same model a few tokens apart.
+```
+
+```
+how you know at sample time: sort, then add. the running total is the
+measurement. first 8 tokens of each
+
+'The capital of France is Par'           'My name is'
+  0 'c'       0.7483   0.7483              0 ' John'    0.0106   0.0106
+  1 'ac'      0.0580   0.8063              1 ' James'   0.0084   0.0190
+  2 'e'       0.0306   0.8370              2 ' David'   0.0079   0.0270
+  3 'is'      0.0155   0.8525              3 ' Michael' 0.0072   0.0342
+  7 'iser'    0.0066   0.8909              7 ' a'       0.0051   0.0556
+
+after the same eight tokens, one is at 89% and the other at 5.6%.
+nothing has to detect "is this confident". the sum says so.
+```
+
+```
+temperature  one number, chosen before the run, applied all 32 steps
+top-k/top-p  a rule that reads the 50257 numbers in front of it, each step
+
+they stack, they do not replace:
+
+logits -> /tau -> softmax -> top-k cut -> top-p cut -> renormalise -> dart
+```
+
+### 2. the cutoff, and why it is free
+
+- we can optimise the sampling by a lot. first, we select n0 elements, not the
+  complete thing. there is a proof that no element smaller than the cutoff
+  probability can be in the nucleus, that is the top-p. so we put all the
+  elements above the cutoff in and calculate that much, and then we always take
+  our probability slice till there: we don't sort the whole thing, and in every
+  loop we only go till that element.
+- this doesn't affect the output. only top-k and top-p do, and why is the point
+  above.
+
+$$\text{cutoff} = \frac{1-p}{n-1}$$
+
+suppose a token with probability q is in the nucleus. everything above it is
+in too, and the walk was still under p when it reached q. the tokens after q
+number at most n-1 and are each at most q, so:
+
+$$\text{mass outside} \le (n-1)\,q < (n-1)\cdot\frac{1-p}{n-1} = 1-p$$
+
+less than 1-p outside means more than p was already inside before q, so the
+walk had stopped. q was never added. in words: for a tiny token to matter,
+everything below it has to be tiny too, and then they cannot add up to the 1-p
+the nucleus is allowed to leave out.
+
+```
+gpt-2, p = 0.9, n = 50257:  cutoff = 0.1 / 50256 = 1.99e-6
+
+how many clear it, so how many get sorted:
+
+  'The capital of France is Par'      1,203 of 50,257    42x less
+  'My name is'                       11,920 of 50,257     4x less
+  'I think the best thing about'     16,511 of 50,257     3x less
+
+a bound, not an estimate: it never drops a token that would have been
+kept, in any distribution. so the text is identical with or without it.
+```
+
+```
+the three cuts, and only two of them are cuts
+
+  cutoff   speed only. the answer is identical with or without it
+  top-k    a real cut, by count. never more than k candidates
+  top-p    a real cut, by mass. as many as it takes to reach p
+```
+
