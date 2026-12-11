@@ -1,13 +1,6 @@
 const std = @import("std");
 
-pub const Config = struct {
-    n_head: u64,
-    n_layer: u64,
-    n_embd: u64,
-    n_ctx: u64,
-    vocab_size: u64,
-    layer_norm_epsilon: f32,
-};
+pub const Config = struct { n_head: u64, n_layer: u64, n_embd: u64, n_ctx: u64, vocab_size: u64, layer_norm_epsilon: f32, eos_token_id: u64 };
 
 pub fn load(gpa: std.mem.Allocator, io: std.Io, weights_path: []const u8) !Config {
     const dir = std.fs.path.dirname(weights_path) orelse ".";
@@ -33,7 +26,7 @@ fn writeFixture(tmp: *std.testing.TmpDir, path_buf: []u8, json: []const u8) ![]c
     return std.fmt.bufPrint(path_buf, ".zig-cache/tmp/{s}/model.safetensors", .{tmp.sub_path});
 }
 
-test "load: reads the six fields and ignores the other eighteen" {
+test "load: reads the seven fields and ignores the rest" {
     // GPT-2's real config.json has 24 keys. Without ignore_unknown_fields the
     // parse dies on attn_pdrop, so the unknown keys here are the point of the
     // test, not decoration. The values are deliberately not GPT-2's, so a
@@ -43,6 +36,7 @@ test "load: reads the six fields and ignores the other eighteen" {
         \\  "activation_function": "gelu_new",
         \\  "architectures": ["GPT2LMHeadModel"],
         \\  "attn_pdrop": 0.1,
+        \\  "eos_token_id": 777,
         \\  "layer_norm_epsilon": 1e-05,
         \\  "n_ctx": 512,
         \\  "n_embd": 128,
@@ -63,6 +57,7 @@ test "load: reads the six fields and ignores the other eighteen" {
     try std.testing.expectEqual(@as(u64, 6), conf.n_layer);
     try std.testing.expectEqual(@as(u64, 128), conf.n_embd);
     try std.testing.expectEqual(@as(u64, 512), conf.n_ctx);
+    try std.testing.expectEqual(@as(u64, 777), conf.eos_token_id);
     try std.testing.expectEqual(@as(u64, 1000), conf.vocab_size);
 
     // 1e-05 in exponent form has to land as a float, not 0, and not an error.
@@ -76,7 +71,8 @@ test "load: the config is found next to the weights, not next to the cwd" {
     // different snapshot directory and it must pick up that snapshot's config.
     const json =
         \\{"n_head": 25, "n_layer": 48, "n_embd": 1600, "n_ctx": 1024,
-        \\ "vocab_size": 50257, "layer_norm_epsilon": 1e-05}
+        \\ "vocab_size": 50257, "layer_norm_epsilon": 1e-05,
+        \\ "eos_token_id": 50256}
     ;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

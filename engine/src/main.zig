@@ -76,12 +76,17 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
+    const seed: u64 = 42;
+    const temperature: f32 = 1.0;
+    var smp = try engine.sampler.Sampler.init(arena, wte.shape[0], seed, temperature);
+
     // stage 0: wte[id] + wpe[pos] -> the residual stream, (T, d)
     const x_pool = try arena.alloc(f32, max_T * d);
 
     const conf = try engine.conf.load(arena, io, tensor_path);
     const n_heads = conf.n_head;
     const ln_eps = conf.layer_norm_epsilon;
+    const stop_token_id = conf.eos_token_id;
 
     // one set of scratch for the whole stack: every block has identical
     // shapes, so block 0's weights are the right thing to size by. allocating
@@ -247,7 +252,9 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         // row 0 because there is only one row, now and forever
-        const next = try engine.ops.argmax(try logits.row(0));
+        const next = try smp.sample(try logits.row(0));
+
+        if (next == stop_token_id) break;
         print("\nnext token -> {d}\n", .{next});
         ids[T] = next;
     }

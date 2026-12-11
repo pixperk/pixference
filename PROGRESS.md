@@ -279,3 +279,36 @@ step 0 committed to a token the model gave 1.1% to.
 ' man' went 0.016 -> 0.114 -> 0.668 as the phrase repeated: the loop
 feeds itself.
 ```
+
+### 2. stopping is not the sampler's job
+
+- argmax will stop at some point, which looks very unnatural. so we want to
+  pick natural tokens, and for that we can use the weighted probability thing.
+  temperature, top-k and top-p have something to do in it, which i don't know
+  fully, but as i code i will.
+- stopping is a separate rule, which a sampler can't do.
+- end of text is a token like any other. argmax has deterministic token
+  choosing, so end of text almost never comes up. with a sampler it just might.
+
+```
+greedy, 'I am a boy', 40 tokens
+
+'I am a boy, and I am a girl. I am a boy, and I am a girl. I am a
+ boy, and I am a girl. I am a boy, and I am a girl.'
+
+highest p(<|endoftext|>) over those 40 steps:  0.002470
+
+never the argmax, not once. so greedy cannot emit the stop token at
+all, and the only thing that ends the text is the budget running out.
+a dart hits 0.00247 about once in 400 throws.
+```
+
+```
+vocab_size 50257, ids 0..50256.  <|endoftext|> is 50256, the last one.
+nothing in the maths treats it differently: it gets a logit, a softmax
+probability and a segment of the ruler like every other token.
+
+stop if  T == max_T        the budget. the only one that fires today
+stop if  next == 50256     <|endoftext|>, the model saying it is done
+```
+
