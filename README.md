@@ -6,18 +6,20 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end. Twelve blocks, ten hand written kernels, no dependencies, and the logits agree with PyTorch to 7e-6.
+GPT-2 runs end to end and generates. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
 tensor type          shape, strides, views, transpose, materialise
-kernels              embed, matmul, matmulT, layernorm, softmax,
-                     addBias, gelu, addInto, scores, attnOut
+kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
+                     gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           one token per run. the loop is next
+generation           greedy, 32 tokens, identical ids to PyTorch. 4.5 s
+sampling             greedy only. temperature, top-k and top-p are next
+kv cache             not yet, so every step recomputes the whole prefix
 ```
 
-The whole model is those ten functions. Nothing else computes anything.
+The whole model is those eleven functions. Nothing else computes anything.
 
 ## run it
 
@@ -47,6 +49,20 @@ converts both ways, and `ref/predict.sh` wires the two together:
 ```
 
 Python only tokenizes there. Every float is computed in Zig.
+
+Generation is greedy and takes a token budget off `max_new` in `main.zig`:
+
+```sh
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
+
+  the cat sat on the floor, and the cat was sitting on the floor.
+  "I'm not sure what happened, but I think it was a cat that was
+```
+
+Build it `-Doptimize=ReleaseFast` before timing anything. The same 32 tokens in
+a debug build run more than ten times slower, because Zig bounds checks every
+one of the 50 billion multiply-adds.
 
 The expected numbers come from `ref/`:
 
@@ -176,7 +192,20 @@ peek.py           downloads the weights, lists the tensors, prints first values
 matmul_check.py   matmuls with integer inputs, so the comparison needs no tolerance
 trace.py          a from-scratch GPT-2 forward pass, every intermediate printed
 tok.py            encode and decode, until pixference has its own BPE
+greedy.py         the generation answer key: greedy ids, one prompt or a REPL
 predict.sh        tokenize, run the engine, decode the prediction
+```
+
+`greedy.py` is the stricter check of the two answer keys. `trace.py` compares
+floats at 1e-4; greedy decoding has no randomness in it at all, so the engine's
+token ids have to match PyTorch's **exactly**. One wrong float anywhere in
+twelve blocks either tips an argmax or it does not, and when it does you read it
+as a different word.
+
+```sh
+./.venv/bin/python -I greedy.py "the cat sat" 8    # one prompt
+./.venv/bin/python -I greedy.py                    # a prompt at a time, ctrl-d to stop
+./.venv/bin/python -I greedy.py -- 16              # the same, 16 tokens each
 ```
 
 `trace.py` is the one that matters for the forward pass. It uses only the raw

@@ -99,7 +99,8 @@ pub fn main(init: std.process.Init) !void {
     const gelu_pool = try arena.alloc(f32, max_T * hidden);
     const mlp_proj_pool = try arena.alloc(f32, max_T * d);
     const ln_f_pool = try arena.alloc(f32, max_T * d);
-    const logits_pool = try arena.alloc(f32, max_T * wte.shape[0]); // 7 MB, the big one
+    // just the last row: 201 KB, and the only pool with no max_T in it
+    const logits_pool = try arena.alloc(f32, wte.shape[0]);
 
     //generation loop
     while (T < max_T) : (T += 1) {
@@ -234,12 +235,19 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
 
-        const logits_buf = logits_pool[0 .. T * wte.shape[0]];
-        const logits = engine.ops.matmulT(x_final, wte, logits_buf) catch |err| {
+        // only the last row predicts anything. rows 0..T-2 answer "what follows
+        // token 5", which ids already knows. they exist because the forward
+        // pass is shaped for training, where all T rows are a training signal.
+        // a (1,d) view, no copy, and it turns 22.9 GMAC of unembedding into 1.2
+        const last = try Tensor.init(x_final.data[(T - 1) * d ..][0..d], &.{ 1, d });
+
+        const logits_buf = logits_pool[0..wte.shape[0]];
+        const logits = engine.ops.matmulT(last, wte, logits_buf) catch |err| {
             print("matmulT failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
-        const next = try engine.ops.argmax(try logits.row(T - 1));
+        // row 0 because there is only one row, now and forever
+        const next = try engine.ops.argmax(try logits.row(0));
         print("\nnext token -> {d}\n", .{next});
         ids[T] = next;
     }
