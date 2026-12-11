@@ -15,7 +15,8 @@ kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
 generation           greedy, 32 tokens, identical ids to PyTorch. 4.5 s
-sampling             greedy only. temperature, top-k and top-p are next
+sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
+tokenizer            none yet. ids go in on the command line
 kv cache             not yet, so every step recomputes the whole prefix
 ```
 
@@ -33,7 +34,7 @@ export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/
 
 cd engine
 zig build && ./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
-zig build test     # 82 tests
+zig build test     # 98 tests
 zig build bench    # always ReleaseFast
 ```
 
@@ -50,15 +51,34 @@ converts both ways, and `ref/predict.sh` wires the two together:
 
 Python only tokenizes there. Every float is computed in Zig.
 
-Generation is greedy and takes a token budget off `max_new` in `main.zig`:
-
 ```sh
 zig build -Doptimize=ReleaseFast
-./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
+./zig-out/bin/engine $PIX_WEIGHTS [options] <token id> [token id ...]
 
-  the cat sat on the floor, and the cat was sitting on the floor.
-  "I'm not sure what happened, but I think it was a cat that was
+  --temp F      sampling temperature, 0 is greedy     (default 1.0)
+  --top-k N     keep the N most likely, 0 is off      (default 40)
+  --top-p F     keep the smallest set summing to F    (default 0.95)
+  --seed N      rng seed, so a run can be repeated    (default 42)
+  --max-new N   how many tokens to generate           (default 32)
 ```
+
+The same prompt at three settings, 32 tokens each, seed 42:
+
+```
+--temp 0        the cat sat on the floor, and the cat was sitting on the
+                floor. "I'm not sure what happened, but I think it was a
+                cat that was
+
+--temp 1        the cat sat firmly on his haunches as the terrified
+--top-k 0       'disturbances' of the imagination had thawed at the
+--top-p 1       encounter soaks into the simple smileys by the nurse
+
+--temp 1        the cat sat against the window), he sat down next
+(defaults)
+```
+
+Greedy loops, raw sampling rambles, and the two cuts sit between them. That is
+the whole argument for top-k and top-p in three lines of output.
 
 Build it `-Doptimize=ReleaseFast` before timing anything. The same 32 tokens in
 a debug build run more than ten times slower, because Zig bounds checks every
@@ -167,6 +187,24 @@ read into the heap          58.464 ms
 
 **Attention is not a primitive.** The other eight kernels know nothing about transformers. `scores` and `attnOut` know about heads, about `qkv` being three projections glued side by side, and about causality, which is what makes the masked half free rather than an extra pass. The price is that both need a second form for a KV cache.
 
+**The sampler is a struct, not an op.** Every function in `ops.zig` is pure and
+stateless. A sampler carries RNG state between calls, which is the only reason
+two identical prefixes can produce two different tokens, so it gets its own
+file. `temperature == 0` returns `argmax` as the limit of the formula rather
+than a mode bolted on the side, which is what keeps `ref/greedy.py` usable as
+an answer key forever.
+
+**The nucleus cutoff, `(1-p)/(n-1)`.** Nothing below that can reach the
+nucleus, provably, so cropping before the sort cannot change the output. It
+drops 97% of the vocabulary on a confident position and 67% on an open-ended
+one. Unlike top-k and top-p it is not a sampling decision at all, only a way to
+sort 1,203 things instead of 50,257.
+
+**Scale the dart, not the probabilities.** After the cuts the survivors sum to
+`cum`, not 1. Multiplying the random coin by `cum` samples from exactly the
+same distribution as dividing every survivor by it, in one multiply instead of
+`n0` divides. Taken from llama2.c.
+
 **One set of scratch buffers for all twelve blocks.** Every block has identical shapes, so block 0 sizes them all: ten allocations instead of a hundred and twenty. The residual stream is a single buffer that each block edits in place.
 
 ## layout
@@ -192,6 +230,7 @@ peek.py           downloads the weights, lists the tensors, prints first values
 matmul_check.py   matmuls with integer inputs, so the comparison needs no tolerance
 trace.py          a from-scratch GPT-2 forward pass, every intermediate printed
 tok.py            encode and decode, until pixference has its own BPE
+gen.sh            one prompt through the engine, checked against pytorch
 greedy.py         the generation answer key: greedy ids, one prompt or a REPL
 predict.sh        tokenize, run the engine, decode the prediction
 ```
@@ -242,9 +281,9 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-The generation loop, which is where `T` stops being a constant. Then a KV
-cache, because regenerating twenty tokens from a three token prompt currently
-costs 21.2 GMAC of recomputation against 1.9 with a cache. Then a BPE
-tokenizer, then making it fast, then a Llama shaped model, then serving.
+A BPE tokenizer, so a prompt can be typed rather than spelled out in integers.
+Then a KV cache, because generating twenty tokens from a three token prompt
+currently costs 21.2 GMAC of recomputation against 1.9 with a cache. Then
+making it fast, then a Llama shaped model, then serving.
 
 One piece at a time, each checked against Python before moving on.
