@@ -251,3 +251,128 @@ test "init: the scratch is the vocabulary size, and deinit frees it" {
     try testing.expectEqual(@as(usize, 50257), smp.probs.len);
     try testing.expectEqual(@as(f32, 1.0), smp.temperature);
 }
+
+// logits of ln(p) softmax back to exactly p, so the expectations below are
+// readable numbers rather than whatever softmax happens to produce
+const p60 = [_]f32{ -0.5108256, -1.2039728, -2.3025851 }; // 0.6, 0.3, 0.1
+
+test "top-k: tokens past k are never picked" {
+    var smp = try Sampler.init(testing.allocator, 5, 11, 1.0, 2, 1.0);
+    defer smp.deinit(testing.allocator);
+
+    var logits = [_]f32{ 5, 4, 3, 2, 1 };
+    const row = try rowOf(&logits);
+
+    var hits = [_]u32{ 0, 0, 0, 0, 0 };
+    for (0..5_000) |_| hits[try smp.sample(row)] += 1;
+
+    try testing.expect(hits[0] > 0 and hits[1] > 0);
+    try testing.expectEqual(@as(u32, 0), hits[2]);
+    try testing.expectEqual(@as(u32, 0), hits[3]);
+    try testing.expectEqual(@as(u32, 0), hits[4]);
+}
+
+test "top-k of 1 is argmax, whatever the temperature" {
+    var smp = try Sampler.init(testing.allocator, 4, 3, 2.5, 1, 1.0);
+    defer smp.deinit(testing.allocator);
+
+    var logits = [_]f32{ 1, 9, 2, 3 };
+    const row = try rowOf(&logits);
+    for (0..200) |_| try testing.expectEqual(@as(u64, 1), try smp.sample(row));
+}
+
+test "top-k beyond the vocabulary changes nothing" {
+    // k = 99 on 3 tokens must behave as k = 0. the guard is k < n0
+    var wide = try Sampler.init(testing.allocator, 3, 77, 1.0, 99, 1.0);
+    defer wide.deinit(testing.allocator);
+    var off = try Sampler.init(testing.allocator, 3, 77, 1.0, 0, 1.0);
+    defer off.deinit(testing.allocator);
+
+    var logits = p60;
+    const row = try rowOf(&logits);
+    for (0..100) |_| try testing.expectEqual(try off.sample(row), try wide.sample(row));
+}
+
+test "top-p keeps the smallest set that reaches p" {
+    // probabilities are 0.6, 0.3, 0.1. running totals 0.6, 0.9, 1.0
+    var logits = p60;
+    const row = try rowOf(&logits);
+
+    // p = 0.5: the first token alone already passes it
+    var tight = try Sampler.init(testing.allocator, 3, 9, 1.0, 0, 0.5);
+    defer tight.deinit(testing.allocator);
+    for (0..200) |_| try testing.expectEqual(@as(u64, 0), try tight.sample(row));
+
+    // p = 0.85: 0.6 is not enough, 0.9 is, so two survive and the third cannot
+    var mid = try Sampler.init(testing.allocator, 3, 9, 1.0, 0, 0.85);
+    defer mid.deinit(testing.allocator);
+    var hits = [_]u32{ 0, 0, 0 };
+    for (0..5_000) |_| hits[try mid.sample(row)] += 1;
+    try testing.expect(hits[0] > 0 and hits[1] > 0);
+    try testing.expectEqual(@as(u32, 0), hits[2]);
+}
+
+test "the survivors keep their ratio, so the dart is scaled by cum" {
+    // 0.6 and 0.3 survive, summing to 0.9. they must come out 2:1, which is
+    // 0.667 and 0.333, not 0.6 and 0.3 with 0.1 of the darts falling off the end
+    var smp = try Sampler.init(testing.allocator, 3, 2718, 1.0, 2, 1.0);
+    defer smp.deinit(testing.allocator);
+
+    var logits = p60;
+    const row = try rowOf(&logits);
+
+    var hits = [_]u32{ 0, 0, 0 };
+    const draws = 40_000;
+    for (0..draws) |_| hits[try smp.sample(row)] += 1;
+
+    const share0 = @as(f64, @floatFromInt(hits[0])) / draws;
+    try testing.expect(share0 > 0.655 and share0 < 0.680);
+    try testing.expectEqual(@as(u32, 0), hits[2]);
+}
+
+test "top-k and top-p: the tighter one binds" {
+    var logits = p60;
+    const row = try rowOf(&logits);
+
+    // k = 1 is tighter than p = 0.99, so one survivor
+    var k_wins = try Sampler.init(testing.allocator, 3, 5, 1.0, 1, 0.99);
+    defer k_wins.deinit(testing.allocator);
+    for (0..100) |_| try testing.expectEqual(@as(u64, 0), try k_wins.sample(row));
+
+    // p = 0.5 is tighter than k = 3, so again one survivor
+    var p_wins = try Sampler.init(testing.allocator, 3, 5, 1.0, 3, 0.5);
+    defer p_wins.deinit(testing.allocator);
+    for (0..100) |_| try testing.expectEqual(@as(u64, 0), try p_wins.sample(row));
+}
+
+test "the crop never changes which tokens can appear" {
+    // the cutoff is a bound, not a heuristic: cropping at (1-p)/(n-1) must
+    // leave the reachable set identical to not cropping at all
+    var logits = [_]f32{ 4, 3, 2, 1, 0, -20 };
+    const row = try rowOf(&logits);
+
+    var smp = try Sampler.init(testing.allocator, 6, 1991, 1.0, 0, 0.999);
+    defer smp.deinit(testing.allocator);
+
+    var hits = [_]u32{ 0, 0, 0, 0, 0, 0 };
+    for (0..20_000) |_| hits[try smp.sample(row)] += 1;
+
+    // the first five are all well above the cutoff and must all appear
+    for (hits[0..5]) |h| try testing.expect(h > 0);
+    // e^-24 is far below it, and far below what p = 0.999 would reach anyway
+    try testing.expectEqual(@as(u32, 0), hits[5]);
+}
+
+test "top-p: the token that reaches p exactly is still inside" {
+    // two equal logits softmax to exactly 0.5 and 0.5 in f32, so the running
+    // total hits p dead on. > keeps both, >= would stop at the first
+    var smp = try Sampler.init(testing.allocator, 2, 4242, 1.0, 0, 0.5);
+    defer smp.deinit(testing.allocator);
+
+    var logits = [_]f32{ 0, 0 };
+    const row = try rowOf(&logits);
+
+    var hits = [_]u32{ 0, 0 };
+    for (0..2_000) |_| hits[try smp.sample(row)] += 1;
+    try testing.expect(hits[0] > 0 and hits[1] > 0);
+}
