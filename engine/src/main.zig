@@ -122,6 +122,9 @@ pub fn main(init: std.process.Init) !void {
     // the whole prompt in one pass, filling the cache at 0..prompt_len
     var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0);
 
+    // enabled after prefill, so the table is decode only
+    if (opt.prof) engine.prof.enable(io);
+
     // ids[pos] is at position pos. one token in, one token out, cache grows
     var pos = prompt_len;
     while (pos < max_T) : (pos += 1) {
@@ -132,6 +135,8 @@ pub fn main(init: std.process.Init) !void {
         // the guard skips one wasted pass on the last iteration
         if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos);
     }
+
+    if (opt.prof) engine.prof.report();
 }
 const Tensor = engine.tensors.Tensor;
 
@@ -146,6 +151,7 @@ const Opts = struct {
     ids: []u64 = &.{}, // the prompt, then room for max_new more
     n_prompt: usize = 0,
     bandwidth: bool = false, // measure the mapping read speed, do not generate
+    prof: bool = false, // per kernel timings, printed at exit
 };
 
 fn usage() noreturn {
@@ -156,7 +162,8 @@ fn usage() noreturn {
     print("  --top-p F     keep the smallest set summing to F    (default 0.95)\n", .{});
     print("  --seed N      rng seed, so a run can be repeated    (default 42)\n", .{});
     print("  --max-new N   how many tokens to generate           (default 32)\n", .{});
-    print("  --bandwidth   time a read of the whole mapping, then exit\n\n", .{});
+    print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
+    print("  --prof        per kernel timings, printed at exit\n\n", .{});
     print("  engine $PIX_WEIGHTS --temp 0 1169 3797 3332    (\"the cat sat\", greedy)\n", .{});
     std.process.exit(1);
 }
@@ -175,9 +182,14 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             i += 1;
             continue;
         }
-        // the only flag that takes no value, so it is handled before the check
+        // the flags that take no value, handled before the check below
         if (std.mem.eql(u8, a, "--bandwidth")) {
             o.bandwidth = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--prof")) {
+            o.prof = true;
             i += 1;
             continue;
         }
@@ -217,7 +229,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
     i = 2;
     while (i < args.len) {
         if (std.mem.startsWith(u8, args[i], "--")) {
-            i += if (std.mem.eql(u8, args[i], "--bandwidth")) 1 else 2;
+            const valueless = std.mem.eql(u8, args[i], "--bandwidth") or std.mem.eql(u8, args[i], "--prof");
+            i += if (valueless) 1 else 2;
             continue;
         }
         o.ids[n] = std.fmt.parseInt(u64, args[i], 10) catch |err| {

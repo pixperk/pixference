@@ -8,6 +8,7 @@ const Tensor = tensors.Tensor;
 const safetensors = @import("safetensors.zig");
 const config = @import("config.zig");
 const ops = @import("ops.zig");
+const prof = @import("prof.zig");
 
 pub const Block = struct {
     ln_1_w: Tensor,
@@ -115,7 +116,9 @@ pub const Model = struct {
         const fc_buf = st.fc_pool[0 .. n_q * self.hidden];
         const gelu_buf = st.gelu_pool[0 .. n_q * self.hidden];
         const mlp_proj_buf = st.mlp_proj_pool[0 .. n_q * self.d];
+        var lap = prof.begin();
         const x = try ops.embed(self.wte, self.wpe, ids, pos, x_buf);
+        lap.mark(.embed);
 
         // identical shapes, own weights. x_buf is all that crosses a block
         for (0..self.conf.n_layer) |l| {
@@ -124,13 +127,16 @@ pub const Model = struct {
             const ln_1_b = self.blocks[l].ln_1_b;
 
             const x_ln = try ops.layernorm(x, ln_1_w, ln_1_b, self.conf.layer_norm_epsilon, ln_buf);
+            lap.mark(.ln_1);
 
             // stage 2: c_attn -> (T, 3d). conv1d stores (in, out), so no transpose
             const c_attn_w = self.blocks[l].attn_w;
             const c_attn_b = self.blocks[l].attn_b;
 
             _ = try ops.matmul(x_ln, c_attn_w, qkv_buf);
+            lap.mark(.qkv);
             _ = try ops.addBias(c_attn_b, qkv_buf);
+            lap.mark(.qkv_bias);
 
             // split the row three ways. after addBias, or q loses its bias.
             // k and v land in the cache, q is scratch for this layer only
@@ -144,6 +150,7 @@ pub const Model = struct {
                 @memcpy(st.v_pool[dst_kv .. dst_kv + self.d], qkv_buf[src + 2 * self.d .. src + 3 * self.d]);
             }
 
+            lap.mark(.split);
             const q = try Tensor.init(q_buf[0 .. n_q * self.d], &.{ n_q, self.d });
             // q is only the new rows, k and v are all of them. that is the cache
             const k = try Tensor.init(st.k_pool[layer_base..][0 .. n_kv * self.d], &.{ n_kv, self.d });
@@ -152,47 +159,61 @@ pub const Model = struct {
             // the only buffers that grow as T^2: 50 MB a block at T=1024
             // stages 5 and 6: q.k/sqrt(hd) per (head, asker, askee), masked
             const scores = try ops.scores(q, k, self.conf.n_head, score_buf);
+            lap.mark(.scores);
             // stage 7: each asker's row becomes a distribution
             const probs = try ops.softmax(scores, probs_buf);
+            lap.mark(.softmax);
             // stage 8: the weighted sum over v. heads merge by where they write
             const attent_out = try ops.attnOut(probs, v, attent_out_buf);
+            lap.mark(.attn_out);
 
             // stage 9: attn.c_proj. where one head reaches another head's columns
             const c_proj_w = self.blocks[l].attn_proj_w;
             const c_proj_b = self.blocks[l].attn_proj_b;
             const atten_proj = try ops.matmul(attent_out, c_proj_w, atten_proj_buf);
+            lap.mark(.attn_proj);
             _ = try ops.addBias(c_proj_b, atten_proj_buf);
+            lap.mark(.attn_proj_bias);
 
             // stage 10: the first residual, in place
             const x_attn = try ops.addInto(atten_proj, x_buf);
+            lap.mark(.resid_1);
 
             // stage 11: ln_2. pre-ln reads the stream and never writes it
             const ln_2_w = self.blocks[l].ln_2_w;
             const ln_2_b = self.blocks[l].ln_2_b;
             const x_ln2 = try ops.layernorm(x_attn, ln_2_w, ln_2_b, self.conf.layer_norm_epsilon, ln_2_buf);
+            lap.mark(.ln_2);
 
             // stage 12: c_fc widens d to 4d
             const c_fc_w = self.blocks[l].fc_w;
             const c_fc_b = self.blocks[l].fc_b;
             const x_fc = try ops.matmul(x_ln2, c_fc_w, fc_buf);
+            lap.mark(.fc);
             _ = try ops.addBias(c_fc_b, fc_buf);
+            lap.mark(.fc_bias);
 
             // stage 13: gelu, elementwise
             const x_gelu = try ops.gelu(x_fc, gelu_buf);
+            lap.mark(.gelu);
 
             // stage 14: c_proj narrows 4d back to d
             const mlp_proj_w = self.blocks[l].mlp_proj_w;
             const mlp_proj_b = self.blocks[l].mlp_proj_b;
             const x_mlp = try ops.matmul(x_gelu, mlp_proj_w, mlp_proj_buf);
+            lap.mark(.mlp_proj);
             _ = try ops.addBias(mlp_proj_b, mlp_proj_buf);
+            lap.mark(.mlp_proj_bias);
 
             // stage 15: the second residual. the result is x_buf
             _ = try ops.addInto(x_mlp, x_buf);
+            lap.mark(.resid_2);
         }
 
         // stage 16: the only layernorm on the stream itself
         const ln_f_buf = st.ln_f_pool[0 .. n_q * self.d];
         const x_final = try ops.layernorm(x, self.ln_f_w, self.ln_f_b, self.conf.layer_norm_epsilon, ln_f_buf);
+        lap.mark(.ln_f);
 
         // only the last row predicts. a (1,d) view, no copy
         const last = try Tensor.init(x_final.data[(n_q - 1) * self.d ..][0..self.d], &.{ 1, self.d });
@@ -200,6 +221,7 @@ pub const Model = struct {
         const logits_buf = st.logits_pool[0..self.wte.shape[0]];
         // stage 17: wte does double duty, there is no lm_head
         const logits = try ops.matmulT(last, self.wte, logits_buf);
+        lap.mark(.logits);
         // row 0 because there is only one row, now and forever
         return logits.row(0);
     }
