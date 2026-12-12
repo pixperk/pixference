@@ -37,10 +37,15 @@ pub fn main(init: std.process.Init) !void {
         const bytes = @as(f64, @floatFromInt(data.len));
         for ([_][]const u8{ "cold", "warm" }) |pass| {
             const t0 = std.Io.Clock.now(.awake, io);
-            var sum: f32 = 0;
-            // sum is unused, but printing it stops the loop being deleted
-            for (all) |x| sum += x;
+            var acc: [8]f32 = @splat(0);
+            var i: usize = 0;
+            while (i + 8 <= all.len) : (i += 8) {
+                inline for (0..8) |j| acc[j] += all[i + j];
+            }
+            while (i < all.len) : (i += 1) acc[0] += all[i];
             const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+            var sum: f32 = 0;
+            for (acc) |a| sum += a;
             const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
             print("pass: {s} ; {d:.2}ms ; {d:.1} GB/s ; sum = {d}\n", .{ pass, ms, (bytes / (ms * 1e6)), sum });
         }
