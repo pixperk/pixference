@@ -91,22 +91,27 @@ pub const Model = struct {
         gpa.free(self.blocks);
     }
 
-    // the whole prompt in, the last row of logits out
-    pub fn forward(self: *const Model, st: *State, ids: []const u64) !Tensor {
-        const T = ids.len;
+    // n_q new tokens starting at position pos, the last row of logits out.
+    // pos == 0 is prefill, pos > 0 reads the cache for everything before it
+    pub fn forward(self: *const Model, st: *State, ids: []const u64, pos: u64) !Tensor {
+        const n_q = ids.len; // how many are new
+        const n_kv = pos + n_q; // how many exist after this call
         // the pools never resize, these windows do
-        const x_buf = st.x_pool[0 .. T * self.d];
-        const ln_buf = st.ln_pool[0 .. T * self.d];
-        const qkv_buf = st.qkv_pool[0 .. T * self.qkv_cols];
-        const score_buf = st.score_pool[0 .. self.conf.n_head * T * T];
-        const probs_buf = st.probs_pool[0 .. self.conf.n_head * T * T];
-        const attent_out_buf = st.attent_out_pool[0 .. T * self.d];
-        const atten_proj_buf = st.atten_proj_pool[0 .. T * self.d];
-        const ln_2_buf = st.ln_2_pool[0 .. T * self.d];
-        const fc_buf = st.fc_pool[0 .. T * self.hidden];
-        const gelu_buf = st.gelu_pool[0 .. T * self.hidden];
-        const mlp_proj_buf = st.mlp_proj_pool[0 .. T * self.d];
-        const x = try ops.embed(self.wte, self.wpe, ids, x_buf);
+        const x_buf = st.x_pool[0 .. n_q * self.d];
+        const ln_buf = st.ln_pool[0 .. n_q * self.d];
+        const qkv_buf = st.qkv_pool[0 .. n_q * self.qkv_cols];
+        const q_buf = st.q_pool[0 .. n_q * self.d];
+
+        // the only two that need both counts
+        const score_buf = st.score_pool[0 .. self.conf.n_head * n_q * n_kv];
+        const probs_buf = st.probs_pool[0 .. self.conf.n_head * n_q * n_kv];
+        const attent_out_buf = st.attent_out_pool[0 .. n_q * self.d];
+        const atten_proj_buf = st.atten_proj_pool[0 .. n_q * self.d];
+        const ln_2_buf = st.ln_2_pool[0 .. n_q * self.d];
+        const fc_buf = st.fc_pool[0 .. n_q * self.hidden];
+        const gelu_buf = st.gelu_pool[0 .. n_q * self.hidden];
+        const mlp_proj_buf = st.mlp_proj_pool[0 .. n_q * self.d];
+        const x = try ops.embed(self.wte, self.wpe, ids, pos, x_buf);
 
         // identical shapes, own weights. x_buf is all that crosses a block
         for (0..self.conf.n_layer) |l| {
@@ -120,17 +125,33 @@ pub const Model = struct {
             const c_attn_w = self.blocks[l].attn_w;
             const c_attn_b = self.blocks[l].attn_b;
 
-            const qkv = try ops.matmul(x_ln, c_attn_w, qkv_buf);
-
+            _ = try ops.matmul(x_ln, c_attn_w, qkv_buf);
             _ = try ops.addBias(c_attn_b, qkv_buf);
+
+            // split the row three ways. after addBias, or q loses its bias.
+            // k and v land in the cache, q is scratch for this layer only
+            const layer_base = l * st.max_T * self.d;
+            for (0..n_q) |t| {
+                const src = t * self.qkv_cols;
+                const dst_q = t * self.d;
+                const dst_kv = layer_base + (pos + t) * self.d;
+                @memcpy(q_buf[dst_q .. dst_q + self.d], qkv_buf[src .. src + self.d]);
+                @memcpy(st.k_pool[dst_kv .. dst_kv + self.d], qkv_buf[src + self.d .. src + 2 * self.d]);
+                @memcpy(st.v_pool[dst_kv .. dst_kv + self.d], qkv_buf[src + 2 * self.d .. src + 3 * self.d]);
+            }
+
+            const q = try Tensor.init(q_buf[0 .. n_q * self.d], &.{ n_q, self.d });
+            // q is only the new rows, k and v are all of them. that is the cache
+            const k = try Tensor.init(st.k_pool[layer_base..][0 .. n_kv * self.d], &.{ n_kv, self.d });
+            const v = try Tensor.init(st.v_pool[layer_base..][0 .. n_kv * self.d], &.{ n_kv, self.d });
 
             // the only buffers that grow as T^2: 50 MB a block at T=1024
             // stages 5 and 6: q.k/sqrt(hd) per (head, asker, askee), masked
-            const scores = try ops.scores(qkv, self.conf.n_head, score_buf);
+            const scores = try ops.scores(q, k, self.conf.n_head, score_buf);
             // stage 7: each asker's row becomes a distribution
             const probs = try ops.softmax(scores, probs_buf);
             // stage 8: the weighted sum over v. heads merge by where they write
-            const attent_out = try ops.attnOut(probs, qkv, attent_out_buf);
+            const attent_out = try ops.attnOut(probs, v, attent_out_buf);
 
             // stage 9: attn.c_proj. where one head reaches another head's columns
             const c_proj_w = self.blocks[l].attn_proj_w;
@@ -165,13 +186,12 @@ pub const Model = struct {
             _ = try ops.addInto(x_mlp, x_buf);
         }
 
-            
         // stage 16: the only layernorm on the stream itself
-        const ln_f_buf = st.ln_f_pool[0 .. T * self.d];
+        const ln_f_buf = st.ln_f_pool[0 .. n_q * self.d];
         const x_final = try ops.layernorm(x, self.ln_f_w, self.ln_f_b, self.conf.layer_norm_epsilon, ln_f_buf);
 
         // only the last row predicts. a (1,d) view, no copy
-        const last = try Tensor.init(x_final.data[(T - 1) * self.d ..][0..self.d], &.{ 1, self.d });
+        const last = try Tensor.init(x_final.data[(n_q - 1) * self.d ..][0..self.d], &.{ 1, self.d });
 
         const logits_buf = st.logits_pool[0..self.wte.shape[0]];
         // stage 17: wte does double duty, there is no lm_head
@@ -183,9 +203,13 @@ pub const Model = struct {
 
 // the mutable half: one wave of activations. sized by max_T once, then sliced
 pub const State = struct {
+    max_T: u64, // the cache stride is l * max_T * d, so State has to know it
     x_pool: []f32,
     ln_pool: []f32,
     qkv_pool: []f32,
+    q_pool: []f32,
+    k_pool: []f32,
+    v_pool: []f32,
     score_pool: []f32,
     probs_pool: []f32,
     attent_out_pool: []f32,
@@ -201,9 +225,13 @@ pub const State = struct {
         const d = m.d;
         const scores = m.conf.n_head * max_T * max_T; // the T^2 one
         return .{
+            .max_T = max_T,
             .x_pool = try gpa.alloc(f32, max_T * d),
             .ln_pool = try gpa.alloc(f32, max_T * d),
             .qkv_pool = try gpa.alloc(f32, max_T * m.qkv_cols),
+            .q_pool = try gpa.alloc(f32, max_T * d),
+            .k_pool = try gpa.alloc(f32, m.conf.n_layer * max_T * d),
+            .v_pool = try gpa.alloc(f32, m.conf.n_layer * max_T * d),
             .score_pool = try gpa.alloc(f32, scores),
             .probs_pool = try gpa.alloc(f32, scores),
             .attent_out_pool = try gpa.alloc(f32, max_T * d),
