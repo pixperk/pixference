@@ -609,3 +609,40 @@ itself: k_pool and v_pool, prefill once and decode one token at a time. 128
 greedy tokens went 58.9s to 2.9s, 44 tokens/second, with the ids still
 identical to pytorch. 111 tests.
 
+## 2026-12-13
+
+### 1. was my machine using its resources nicely?
+
+to read everything in memory, was my machine taking or using its resources
+nicely? it was not. when i ran parallel accumulators i found that more data
+could be read in a second, and that meant i had not reached the memory
+roofline yet.
+
+```
+548.1 MB of weights, summed, no matmul in the way
+
+                   ms      GB/s
+  warm x1        64.2       8.5
+  warm x16        6.7      81.8
+```
+
+```
+sweeping the number of accumulators
+
+  accs     GB/s
+     1      8.4
+     2     15.8     each doubling doubles the speed
+     4     30.8
+     8     56.9
+    10     64.8
+    16     79.8     plateau
+    32     80.0
+```
+
+```
+495 MB read per decode token
+
+  memory roof     6.0 ms/token    165 tok/s
+  pixference     21.3 ms/token     46.9 tok/s
+  on the table         3.5x
+```
