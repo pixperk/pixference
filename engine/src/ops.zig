@@ -14,19 +14,20 @@ const TensorError = tensors.TensorError;
 // -------------------------------------------------------------------------
 
 // wte[id] + wpe[pos], one row per token. pos is the slot, not the id
-pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, dst: []f32) TensorError!Tensor {
+pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, pos: u64, dst: []f32) TensorError!Tensor {
     if (wte.rank != 2 or wpe.rank != 2) return TensorError.NotAMatrix;
     if (wte.shape[1] != wpe.shape[1]) return TensorError.InnerDimensionMismatch;
     if (dst.len != ids.len * wte.shape[1]) return TensorError.ShapeMismatch;
+    if (pos + ids.len > wpe.shape[0]) return TensorError.Overflow;
 
     const d = wte.shape[1];
 
     for (ids, 0..) |id, i| {
         // the token is looked up by id, the position by where it sits
         const tok = try wte.row(id);
-        const pos = try wpe.row(i);
+        const pe = try wpe.row(pos + i);
         for (0..d) |c| {
-            dst[i * d + c] = tok.data[c] + pos.data[c];
+            dst[i * d + c] = tok.data[c] + pe.data[c];
         }
     }
 
@@ -685,7 +686,7 @@ test "embed: one row per token, hand checkable" {
 
     const ids = [_]u64{ 2, 0 };
     var dst: [6]f32 = undefined;
-    const x = try embed(wte, wpe, &ids, &dst);
+    const x = try embed(wte, wpe, &ids, 0, &dst);
 
     // position 0 holds token 2:  wte[2] + wpe[0] =    7+100,   8+200,   9+300
     // position 1 holds token 0:  wte[0] + wpe[1] =   1+1000,  2+2000,  3+3000
@@ -705,9 +706,48 @@ test "embed: the position index is the position, not the token" {
 
     const same_twice = [_]u64{ 1, 1 }; // token 1 at positions 0 and 1
     var dst: [2]f32 = undefined;
-    _ = try embed(wte, wpe, &same_twice, &dst);
+    _ = try embed(wte, wpe, &same_twice, 0, &dst);
     // wte[1]=2, so 2+10 and 2+20
     try std.testing.expectEqualSlices(f32, &.{ 12, 22 }, &dst);
+}
+
+test "embed: pos shifts which rows of wpe are read" {
+    // the same token at two positions must come out different. without
+    // wpe.row(pos + i) every decoded token thinks it is the first word
+    var wte_buf = [_]f32{ 100, 200, 300, 400 }; // two tokens, d = 2
+    var wpe_buf = [_]f32{ 1, 1, 2, 2, 3, 3 }; // three positions
+    const wte = try Tensor.init(&wte_buf, &.{ 2, 2 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 3, 2 });
+
+    const ids = [_]u64{1}; // token 1 is [300, 400]
+    var at0: [2]f32 = undefined;
+    var at2: [2]f32 = undefined;
+    _ = try embed(wte, wpe, &ids, 0, &at0);
+    _ = try embed(wte, wpe, &ids, 2, &at2);
+
+    try std.testing.expectEqualSlices(f32, &.{ 301, 401 }, &at0); // + wpe[0]
+    try std.testing.expectEqualSlices(f32, &.{ 303, 403 }, &at2); // + wpe[2]
+}
+
+test "embed: a decode call reads the same wpe row as the prefill it follows" {
+    // prefill three tokens, then embed the third alone at pos 2. the row has
+    // to match, or the cache and the recompute disagree about position
+    var wte_buf: [12]f32 = undefined;
+    for (&wte_buf, 1..) |*q, i| q.* = @floatFromInt(i * 10);
+    var wpe_buf: [8]f32 = undefined;
+    for (&wpe_buf, 1..) |*q, i| q.* = @floatFromInt(i);
+    const wte = try Tensor.init(&wte_buf, &.{ 3, 4 });
+    const wpe = try Tensor.init(&wpe_buf, &.{ 2, 4 });
+
+    const all = [_]u64{ 0, 2 };
+    var full: [8]f32 = undefined;
+    _ = try embed(wte, wpe, &all, 0, &full);
+
+    const last = [_]u64{2};
+    var one: [4]f32 = undefined;
+    _ = try embed(wte, wpe, &last, 1, &one);
+
+    try std.testing.expectEqualSlices(f32, full[4..8], &one);
 }
 
 test "embed: guards, including the two row() gives for free" {
@@ -719,21 +759,21 @@ test "embed: guards, including the two row() gives for free" {
     const ids = [_]u64{ 2, 0 };
 
     var too_small: [3]f32 = undefined;
-    try std.testing.expectError(TensorError.ShapeMismatch, embed(wte, wpe, &ids, &too_small));
+    try std.testing.expectError(TensorError.ShapeMismatch, embed(wte, wpe, &ids, 0, &too_small));
 
     const v = try Tensor.init(&wte_buf, &.{12});
-    try std.testing.expectError(TensorError.NotAMatrix, embed(v, wpe, &ids, &dst));
+    try std.testing.expectError(TensorError.NotAMatrix, embed(v, wpe, &ids, 0, &dst));
 
     // a token id past the end of the vocabulary. row() rejects it, so embed
     // never has to check the vocabulary size itself.
     const bad_id = [_]u64{ 99, 0 };
-    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &bad_id, &dst));
+    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &bad_id, 0, &dst));
 
     // more positions than wpe has rows. on the real model wpe has 1024 rows,
     // so this same guard is what enforces GPT-2's context limit.
     const too_long = [_]u64{ 0, 1, 2 };
     var nine: [9]f32 = undefined;
-    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &too_long, &nine));
+    try std.testing.expectError(TensorError.IndexOutOfRange, embed(wte, wpe, &too_long, 0, &nine));
 }
 
 test "matmul: the case you can check on paper" {
