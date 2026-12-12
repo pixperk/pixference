@@ -14,10 +14,10 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, 32 tokens, identical ids to PyTorch. 4.5 s
+generation           greedy, identical ids to PyTorch. 44 tokens/second
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
+kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 tokenizer            none yet. ids go in on the command line
-kv cache             not yet, so every step recomputes the whole prefix
 ```
 
 The whole model is those eleven functions. Nothing else computes anything.
@@ -171,6 +171,22 @@ A cache makes a decode step cost the same at step 3 and step 128, about 124
 MMAC. The prediction, recorded before the work: **59 seconds becomes 2 or 3, and
 the `ms per token` column stops climbing.**
 
+With the cache:
+
+```
+ max-new    seconds      tok/s   ms per token   speedup
+      32      0.798      40.1           25.0      5.2x
+      64      1.509      42.4           23.6     10.0x
+     128      2.897      44.2           22.6     20.3x
+```
+
+The per-token column does not just stop climbing, it falls, because the 1.2 s
+of mmap and first-touch now amortises over more tokens. The speedup keeps
+growing with length because an `O(n^2)` term was removed, not reduced: at 512
+tokens it would be around 80x.
+
+Single core, no BLAS, no hand written SIMD, f32 throughout.
+
 Loading, measured with a warm page cache:
 
 ```
@@ -204,6 +220,15 @@ read into the heap          58.464 ms
 **Attention scores are `(n_heads, T, T)`.** Softmax normalises the last dimension, so the askee axis has to be last. That buffer is the only thing in the model growing as `T^2`: 432 bytes at three tokens, 50.3 MB per block at 1024.
 
 **Attention is not a primitive.** The other eight kernels know nothing about transformers. `scores` and `attnOut` know about heads, about `qkv` being three projections glued side by side, and about causality, which is what makes the masked half free rather than an extra pass. The price is that both need a second form for a KV cache.
+
+**The attention kernels take `n_q` and `n_kv`, not one `T`.** A cache means one
+token asking against many, so the two counts differ and one fused `(T, 3d)`
+tensor cannot express that. `scores(q, k, ...)` and `attnOut(probs, v, ...)`
+count them separately, and the mask becomes `t2 > n_kv - n_q + t`, where
+`n_kv - n_q` is just how many tokens were already cached. Prefill is the
+`n_q == n_kv` case of the same code, so there is no second kernel: speculative
+decoding, which verifies 8 drafts against a long cache, is `n_q = 8` and needs
+nothing new.
 
 **The sampler is a struct, not an op.** Every function in `ops.zig` is pure and
 stateless. A sampler carries RNG state between calls, which is the only reason
@@ -300,8 +325,8 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 ## what comes next
 
 A BPE tokenizer, so a prompt can be typed rather than spelled out in integers.
-Then a KV cache, because generating twenty tokens from a three token prompt
-currently costs 21.2 GMAC of recomputation against 1.9 with a cache. Then
-making it fast, then a Llama shaped model, then serving.
+Then making it fast: SIMD, threads, cache-friendly layouts, quantization,
+measured before and after each time. Then a Llama shaped model, then serving,
+then speculative decoding.
 
 One piece at a time, each checked against Python before moving on.
