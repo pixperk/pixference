@@ -29,6 +29,24 @@ pub fn main(init: std.process.Init) !void {
     };
     defer archive.deinit(io);
 
+    // every weight read once, no matmul. cold is page faults, warm is RAM
+    if (opt.bandwidth) {
+        const data = archive.mmap.memory[archive.data_start..];
+        // same bytes as f32. align(1): they start at 14291
+        const all: []align(1) f32 = std.mem.bytesAsSlice(f32, data);
+        const bytes = @as(f64, @floatFromInt(data.len));
+        for ([_][]const u8{ "cold", "warm" }) |pass| {
+            const t0 = std.Io.Clock.now(.awake, io);
+            var sum: f32 = 0;
+            // sum is unused, but printing it stops the loop being deleted
+            for (all) |x| sum += x;
+            const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+            const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
+            print("pass: {s} ; {d:.2}ms ; {d:.1} GB/s ; sum = {d}\n", .{ pass, ms, (bytes / (ms * 1e6)), sum });
+        }
+        return;
+    }
+
     // scaffolding from the parser days, not the model. first thing to delete
     print("file size: {d}\n", .{archive.mmap.memory.len});
     print("header size is {d}\n", .{archive.header.len});
@@ -111,6 +129,7 @@ const Opts = struct {
     max_new: usize = 32,
     ids: []u64 = &.{}, // the prompt, then room for max_new more
     n_prompt: usize = 0,
+    bandwidth: bool = false, // measure the mapping read speed, do not generate
 };
 
 fn usage() noreturn {
@@ -120,7 +139,8 @@ fn usage() noreturn {
     print("  --top-k N     keep the N most likely, 0 is off      (default 40)\n", .{});
     print("  --top-p F     keep the smallest set summing to F    (default 0.95)\n", .{});
     print("  --seed N      rng seed, so a run can be repeated    (default 42)\n", .{});
-    print("  --max-new N   how many tokens to generate           (default 32)\n\n", .{});
+    print("  --max-new N   how many tokens to generate           (default 32)\n", .{});
+    print("  --bandwidth   time a read of the whole mapping, then exit\n\n", .{});
     print("  engine $PIX_WEIGHTS --temp 0 1169 3797 3332    (\"the cat sat\", greedy)\n", .{});
     std.process.exit(1);
 }
@@ -136,6 +156,12 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         const a = args[i];
         if (!std.mem.startsWith(u8, a, "--")) {
             o.n_prompt += 1;
+            i += 1;
+            continue;
+        }
+        // the only flag that takes no value, so it is handled before the check
+        if (std.mem.eql(u8, a, "--bandwidth")) {
+            o.bandwidth = true;
             i += 1;
             continue;
         }
@@ -161,7 +187,7 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         i += 2;
     }
 
-    if (o.n_prompt == 0) {
+    if (o.n_prompt == 0 and !o.bandwidth) {
         print("no token ids given\n\n", .{});
         usage();
     }
@@ -175,7 +201,7 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
     i = 2;
     while (i < args.len) {
         if (std.mem.startsWith(u8, args[i], "--")) {
-            i += 2;
+            i += if (std.mem.eql(u8, args[i], "--bandwidth")) 1 else 2;
             continue;
         }
         o.ids[n] = std.fmt.parseInt(u64, args[i], 10) catch |err| {
