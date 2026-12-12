@@ -18,7 +18,7 @@ pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, pos: u64, dst: []f32) T
     if (wte.rank != 2 or wpe.rank != 2) return TensorError.NotAMatrix;
     if (wte.shape[1] != wpe.shape[1]) return TensorError.InnerDimensionMismatch;
     if (dst.len != ids.len * wte.shape[1]) return TensorError.ShapeMismatch;
-    if (pos + ids.len > wpe.shape[0]) return TensorError.Overflow;
+    if (pos + ids.len > wpe.shape[0]) return TensorError.IndexOutOfRange;
 
     const d = wte.shape[1];
 
@@ -246,7 +246,7 @@ pub fn scores(q: Tensor, k: Tensor, n_heads: u64, dst: []f32) TensorError!Tensor
     if (dst.len != n_heads * n_q * n_kv) return TensorError.ShapeMismatch;
 
     // query rows are always the last n_q positions, so row t is token offset+t
-    const offset = n_kv - n_q;
+    const offset = n_kv - n_q; //already + new - new
 
     for (0..n_heads) |h| { //which head
         for (0..n_q) |t| { //which token is asking
