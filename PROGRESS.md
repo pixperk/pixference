@@ -560,3 +560,52 @@ so scores never has to know which mode it is in, and step 9 needs no
 new kernel.
 ```
 
+### 4. pos, and the kv cache landing
+
+- pos is what we see after the current prompt length, so the query is the
+  current row only for decode.
+
+```
+the invariant: ids[n] is at position n
+
+prefill   forward(ids[0..prompt_len], 0)      n_q = prompt_len, n_kv = same
+decode    forward(ids[n .. n+1], n)           n_q = 1, n_kv = n+1
+
+pos appears in exactly four places:
+  the signature
+  score_buf and probs_buf, the only two sized by both counts
+  the cache write, at (pos + t) * d
+  embed, which needs wpe.row(pos + i) or every token thinks it is the first
+```
+
+```
+q is only the new rows, k and v are all of them. that asymmetry is the cache
+
+  q  (n_q,  d)   from q_pool, scratch, thrown away each layer
+  k  (n_kv, d)   from k_pool[l*max_T*d ..], kept
+  v  (n_kv, d)   from v_pool[l*max_T*d ..], kept
+```
+
+```
+128 greedy tokens, same prompt, same ids out
+
+              before      after     speedup
+   32 tokens   4.169s     0.798s      5.2x
+   64 tokens  15.058s     1.509s     10.0x
+  128 tokens  58.938s     2.897s     20.3x
+
+  ms per token   130 -> 461      25.0 -> 22.6
+
+the per token cost stops climbing, and falls, because the 1.2s of mmap
+amortises. the speedup grows with length: an O(n^2) term was removed,
+not reduced.
+```
+
+**completed:** model.zig, which took the forward pass out of main (350 lines to
+187): Block, Model and State, with state passed in rather than owned so two
+sequences can share one mapping. scores and attnOut generalised to take q, k
+and v separately, masked by n_kv - n_q. embed given a pos. then the cache
+itself: k_pool and v_pool, prefill once and decode one token at a time. 128
+greedy tokens went 58.9s to 2.9s, 44 tokens/second, with the ids still
+identical to pytorch. 111 tests.
+
