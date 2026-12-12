@@ -8,6 +8,7 @@ const std = @import("std");
 const tensors = @import("tensors.zig");
 const Tensor = tensors.Tensor;
 const TensorError = tensors.TensorError;
+const V = @Vector(4, f32);
 
 // -------------------------------------------------------------------------
 // embedding
@@ -80,9 +81,21 @@ pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
         const a_off = i * K;
         for (0..N) |j| {
             const b_off = j * K;
-            var sum: f32 = 0;
+            var acc: [4]V = @splat(@splat(0));
+            var k: usize = 0;
+
             // both rows walk stride 1, so this is a dot product, no ikj flip
-            for (0..K) |k| sum += a.data[a_off + k] * b.data[b_off + k];
+            while (k + 16 <= K) : (k += 16) {
+                inline for (0..4) |g| {
+                    const av = @as(*align(1) const V, @ptrCast(a.data.ptr + a_off + k + g * 4)).*;
+                    const bv = @as(*align(1) const V, @ptrCast(b.data.ptr + b_off + k + g * 4)).*;
+                    acc[g] += av * bv;
+                }
+            }
+            var v: V = @splat(0);
+            for (acc) |x| v += x;
+            var sum = @reduce(.Add, v);
+            while (k < K) : (k += 1) sum += a.data[a_off + k] * b.data[b_off + k];
             dst[i * N + j] = sum;
         }
     }
@@ -1036,6 +1049,39 @@ test "matmulT: agrees with matmul once b is materialised transposed" {
 
     // small integers, so the two summation orders round identically
     try std.testing.expectEqualSlices(f32, &slow, &fast);
+}
+
+test "matmulT: K past the unroll width, with a tail" {
+    // 19 = 16 + 3: one full group through the wide path, three through the
+    // tail. every other matmulT test has K < 16 and never enters the wide path
+    var abuf = [_]f32{ -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4 }; // (2,19)
+    var bbuf = [_]f32{ 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0 }; // (4,19)
+
+    const a = try Tensor.init(&abuf, &.{ 2, 19 });
+    const b = try Tensor.init(&bbuf, &.{ 4, 19 });
+
+    var got: [8]f32 = undefined;
+    _ = try matmulT(a, b, &got);
+
+    // small integers, so every summation order rounds identically
+    const want = [_]f32{ -98, -94, -79, -31, -76, -97, -96, -73 };
+    try std.testing.expectEqualSlices(f32, &want, &got);
+}
+
+test "matmul: N past the unroll width, with a tail" {
+    // matmul's inner loop walks N, not K, so N is the dimension that a wide
+    // path would unroll. 19 leaves a tail whatever the width
+    var abuf = [_]f32{ 0, -4, 3, -1, -5, 2 }; // (2,3)
+    var bbuf = [_]f32{ -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4, 0, -4, 3, -1, -5, 2, -2, 5, 1, -3, 4 }; // (3,19)
+
+    const a = try Tensor.init(&abuf, &.{ 2, 3 });
+    const b = try Tensor.init(&bbuf, &.{ 3, 19 });
+
+    var got: [38]f32 = undefined;
+    _ = try matmul(a, b, &got);
+
+    const want = [_]f32{ 5, -35, 2, 6, -1, 3, 7, 0, 4, 8, 1, 5, -35, 2, 6, -1, 3, 7, 0, 11, -39, -1, 15, -13, 3, 19, -9, 7, 12, -5, 11, -39, -1, 15, -13, 3, 19, -9 };
+    try std.testing.expectEqualSlices(f32, &want, &got);
 }
 
 test "matmulT: rejects bad operands" {
