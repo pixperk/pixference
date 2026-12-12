@@ -479,3 +479,84 @@ the three cuts, and only two of them are cuts
   top-p    a real cut, by mass. as many as it takes to reach p
 ```
 
+### 3. generalising scores for the kv cache
+
+- where we were passing scores the qkv matrix, now we pass it q and k tensors
+  separately. for the prefill phase we give queries for the whole table, that
+  means every token to every other token, but for decode only the current token
+  to every other token. so q will be shape[0] = 1 on decode.
+- that is calculated by the offset, which is n_kv minus n_q. in the prefill
+  phase n_kv and n_q are the same, say 3 and 3, so the offset is 0.
+- the position is the offset plus the token number, and everything after that
+  position becomes minus infinity.
+
+```
+scores(qkv, n_heads, dst)        ->  scores(q, k, n_heads, dst)
+       (T, 3d)                            (n_q, d)  (n_kv, d)
+
+one tensor has one row count, and it was doing two jobs: how many ask,
+and how many can be asked. in decode those differ, so the input splits.
+```
+
+```
+   prefill n_q=3 n_kv=3            decode n_q=1 n_kv=4
+        k0 k1 k2                        k0 k1 k2 k3
+   q0 [  *  -  - ]                 q3 [  *  *  *  * ]
+   q1 [  *  *  - ]
+   q2 [  *  *  * ]                 the same bottom row, computed alone
+
+rows 0..2 were finished in earlier steps and cannot change.
+```
+
+```
+offset = n_kv - n_q = (already cached) + (new) - (new) = already cached
+pos    = offset + t
+
+  prefill  n_kv=3 n_q=3  offset=0   pos = t      row i is token i
+  decode   n_kv=4 n_q=1  offset=3   pos = 3      the one row is token 3
+
+t is which row of the output. pos is which token that row actually is.
+they were the same number until the cache arrived.
+```
+
+```
+d=4, one head. every value the loop sees
+
+  prefill offset=0                  decode offset=3
+  t  pos  t2  t2>pos  dst           t  pos  t2  t2>pos  dst
+  0   0    0    no     0            0   3    0    no     0
+  0   0    1   YES    1 -inf        0   3    1    no     1
+  0   0    2   YES    2 -inf        0   3    2    no     2
+  1   1    0    no     3            0   3    3    no     3
+  1   1    1    no     4
+  1   1    2   YES    5 -inf        four slots, none masked: token 3
+  2   2    0    no     6            may see everything including itself
+  2   2    1    no     7
+  2   2    2    no     8
+```
+
+```
+what the function stopped doing
+
+  gone     row % 3, d = row / 3        no fused thirds
+  gone     + d to reach the k base     k has its own tensor
+  changed  t*row -> t*d                the stride is d, not 3d
+  changed  T, T -> n_q, n_kv
+  changed  t2 > t -> t2 > offset + t
+
+old   q: t*2304 + h*64     k: t2*2304 + 768 + h*64
+new   q: t*768  + h*64     k: t2*768  + h*64
+```
+
+```
+n_q < n_kv is what makes it decode, not n_q == 1
+
+  n_q=3 n_kv=3     prefill
+  n_q=1 n_kv=1     also prefill, a one token prompt
+  n_q=1 n_kv=4     decode
+  n_q=8 n_kv=100   speculative decoding, 8 drafts verified in one pass
+
+so scores never has to know which mode it is in, and step 9 needs no
+new kernel.
+```
+
