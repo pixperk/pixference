@@ -106,6 +106,8 @@ pub fn main(init: std.process.Init) !void {
     // just the last row: 201 KB, and the only pool with no max_T in it
     const logits_pool = try arena.alloc(f32, wte.shape[0]);
 
+    const blocks = try engine.model.loadBlocks(arena, &archive, conf.n_layer);
+
     //generation loop
     while (T < max_T) : (T += 1) {
         // the only place that knows T. every stage below reads these names, so
@@ -131,8 +133,8 @@ pub fn main(init: std.process.Init) !void {
         for (0..conf.n_layer) |l| {
             // stage 1: ln_1(x), each row to mean 0 variance 1 then gamma and beta.
             // eps is a caller's argument so ops.zig never learns a gpt-2 number
-            const ln_1_w = try blockTensor(&archive, l, "ln_1.weight");
-            const ln_1_b = try blockTensor(&archive, l, "ln_1.bias");
+            const ln_1_w = blocks[l].ln_1_w;
+            const ln_1_b = blocks[l].ln_1_b;
 
             const x_ln = engine.ops.layernorm(x, ln_1_w, ln_1_b, ln_eps, ln_buf) catch |err| {
                 print("layernorm failed: {s}\n", .{@errorName(err)});
@@ -141,8 +143,8 @@ pub fn main(init: std.process.Init) !void {
 
             // stage 2: x_ln @ c_attn + bias -> (T, 3d). conv1d stores (in, out), so
             // the weight goes in as-is. no transpose, and this is gpt-2's big trap
-            const c_attn_w = try blockTensor(&archive, l, "attn.c_attn.weight");
-            const c_attn_b = try blockTensor(&archive, l, "attn.c_attn.bias");
+            const c_attn_w = blocks[l].attn_w;
+            const c_attn_b = blocks[l].attn_b;
 
             const qkv = engine.ops.matmul(x_ln, c_attn_w, qkv_buf) catch |err| {
                 print("matmul failed: {s}\n", .{@errorName(err)});
@@ -165,8 +167,8 @@ pub fn main(init: std.process.Init) !void {
 
             // stage 9: attn.c_proj, (d, d). the only op in attention where one head's
             // output can reach another head's columns. no block structure in it
-            const c_proj_w = try blockTensor(&archive, l, "attn.c_proj.weight");
-            const c_proj_b = try blockTensor(&archive, l, "attn.c_proj.bias");
+            const c_proj_w = blocks[l].attn_proj_w;
+            const c_proj_b = blocks[l].attn_proj_b;
             const atten_proj = engine.ops.matmul(attent_out, c_proj_w, atten_proj_buf) catch |err| {
                 print("matmul failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
@@ -184,16 +186,16 @@ pub fn main(init: std.process.Init) !void {
 
             // stage 11: ln_2, the mlp branch's own copy. pre-ln, so it reads the
             // stream and never writes it, which is what keeps 12 blocks trainable
-            const ln_2_w = try blockTensor(&archive, l, "ln_2.weight");
-            const ln_2_b = try blockTensor(&archive, l, "ln_2.bias");
+            const ln_2_w = blocks[l].ln_2_w;
+            const ln_2_b = blocks[l].ln_2_b;
             const x_ln2 = engine.ops.layernorm(x_attn, ln_2_w, ln_2_b, ln_eps, ln_2_buf) catch |err| {
                 print("layernorm failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
 
             // stage 12: mlp.c_fc widens d to 4d. the 3072 comes off the weight
-            const c_fc_w = try blockTensor(&archive, l, "mlp.c_fc.weight");
-            const c_fc_b = try blockTensor(&archive, l, "mlp.c_fc.bias");
+            const c_fc_w = blocks[l].fc_w;
+            const c_fc_b = blocks[l].fc_b;
             const x_fc = engine.ops.matmul(x_ln2, c_fc_w, fc_buf) catch |err| {
                 print("matmul failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
@@ -210,8 +212,8 @@ pub fn main(init: std.process.Init) !void {
             };
 
             // stage 14: mlp.c_proj narrows 4d back to d, residual width again
-            const mlp_proj_w = try blockTensor(&archive, l, "mlp.c_proj.weight");
-            const mlp_proj_b = try blockTensor(&archive, l, "mlp.c_proj.bias");
+            const mlp_proj_w = blocks[l].mlp_proj_w;
+            const mlp_proj_b = blocks[l].mlp_proj_b;
             const x_mlp = engine.ops.matmul(x_gelu, mlp_proj_w, mlp_proj_buf) catch |err| {
                 print("matmul failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
@@ -345,9 +347,4 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         i += 1;
     }
     return o;
-}
-fn blockTensor(archive: *const engine.safetensors.Archive, layer: u64, suffix: []const u8) !Tensor {
-    var buf: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buf, "h.{d}.{s}", .{ layer, suffix });
-    return archive.tensor(name);
 }
