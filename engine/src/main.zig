@@ -35,12 +35,13 @@ pub fn main(init: std.process.Init) !void {
         // same bytes as f32. align(1): they start at 14291
         const all: []align(1) f32 = std.mem.bytesAsSlice(f32, data);
         const bytes = @as(f64, @floatFromInt(data.len));
-        for ([_][]const u8{ "cold", "warm" }) |pass| {
+        // 16 chains, enough that none of them is ever waiting
+        for ([_][]const u8{ "cold x16", "warm x16" }) |pass| {
             const t0 = std.Io.Clock.now(.awake, io);
-            var acc: [8]f32 = @splat(0);
+            var acc: [16]f32 = @splat(0);
             var i: usize = 0;
-            while (i + 8 <= all.len) : (i += 8) {
-                inline for (0..8) |j| acc[j] += all[i + j];
+            while (i + 16 <= all.len) : (i += 16) {
+                inline for (0..16) |j| acc[j] += all[i + j];
             }
             while (i < all.len) : (i += 1) acc[0] += all[i];
             const d = t0.durationTo(std.Io.Clock.now(.awake, io));
@@ -48,6 +49,16 @@ pub fn main(init: std.process.Init) !void {
             for (acc) |a| sum += a;
             const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
             print("pass: {s} ; {d:.2}ms ; {d:.1} GB/s ; sum = {d}\n", .{ pass, ms, (bytes / (ms * 1e6)), sum });
+        }
+
+        // one chain, so every add waits for the one before it
+        {
+            const t0 = std.Io.Clock.now(.awake, io);
+            var sum: f32 = 0;
+            for (all) |x| sum += x;
+            const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+            const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
+            print("pass: {s} ; {d:.2}ms ; {d:.1} GB/s ; sum = {d}\n", .{ "warm x1", ms, (bytes / (ms * 1e6)), sum });
         }
         return;
     }
