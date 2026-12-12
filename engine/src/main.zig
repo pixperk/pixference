@@ -57,10 +57,11 @@ pub fn main(init: std.process.Init) !void {
 
     // shapes come from the file's header, so no dimension is written down
     // here. gpt-2 medium would need no change
-    const wte = try archive.tensor("wte.weight");
-    const wpe = try archive.tensor("wpe.weight");
-    const d = wte.shape[1]; // the residual width, 768, off the file
-    print("\nwte {any}  wpe {any}  width {d}\n", .{ wte.shape[0..2], wpe.shape[0..2], d });
+    var mdl = try engine.model.Model.load(arena, &archive, io, tensor_path);
+    defer mdl.deinit(arena);
+    print("\nwte {any}  wpe {any}  width {d}  layers {d}\n", .{
+        mdl.wte.shape[0..2], mdl.wpe.shape[0..2], mdl.d, mdl.conf.n_layer,
+    });
 
     // token ids off the command line. a tokenizer replaces parseArgs's number
     // reading later and nothing else has to change.
@@ -71,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
 
     var smp = try engine.sampler.Sampler.init(
         arena,
-        wte.shape[0],
+        mdl.wte.shape[0],
         opt.seed,
         opt.temperature,
         opt.top_k,
@@ -79,58 +80,41 @@ pub fn main(init: std.process.Init) !void {
     );
     defer smp.deinit(arena);
 
-    // stage 0: wte[id] + wpe[pos] -> the residual stream, (T, d)
-    const x_pool = try arena.alloc(f32, max_T * d);
+    // one wave of activations, sized by max_T once and sliced to T each step
+    var st = try engine.model.State.init(arena, &mdl, max_T);
+    defer st.deinit(arena);
 
-    const conf = try engine.conf.load(arena, io, tensor_path);
-    const n_heads = conf.n_head;
-    const ln_eps = conf.layer_norm_epsilon;
-    const stop_token_id = conf.eos_token_id;
-
-    // one set of scratch for the whole stack: every block has identical
-    // shapes, so block 0's weights are the right thing to size by. allocating
-    // per block would cost 12x this for no reason.
-    const qkv_cols = (try archive.tensor("h.0.attn.c_attn.weight")).shape[1]; // 3d
-    const hidden = (try archive.tensor("h.0.mlp.c_fc.weight")).shape[1]; // 4d
-    const ln_pool = try arena.alloc(f32, max_T * d);
-    const qkv_pool = try arena.alloc(f32, max_T * qkv_cols);
-    const score_pool = try arena.alloc(f32, n_heads * max_T * max_T); // the T^2 one
-    const probs_pool = try arena.alloc(f32, score_pool.len);
-    const attent_out_pool = try arena.alloc(f32, max_T * d);
-    const atten_proj_pool = try arena.alloc(f32, max_T * d);
-    const ln_2_pool = try arena.alloc(f32, max_T * d);
-    const fc_pool = try arena.alloc(f32, max_T * hidden);
-    const gelu_pool = try arena.alloc(f32, max_T * hidden);
-    const mlp_proj_pool = try arena.alloc(f32, max_T * d);
-    const ln_f_pool = try arena.alloc(f32, max_T * d);
-    // just the last row: 201 KB, and the only pool with no max_T in it
-    const logits_pool = try arena.alloc(f32, wte.shape[0]);
-
-    const blocks = try engine.model.loadBlocks(arena, &archive, conf.n_layer);
+    const d = mdl.d;
+    const n_heads = mdl.conf.n_head;
+    const ln_eps = mdl.conf.layer_norm_epsilon;
+    const stop_token_id = mdl.conf.eos_token_id;
+    const blocks = mdl.blocks;
+    const qkv_cols = mdl.qkv_cols;
+    const hidden = mdl.hidden;
 
     //generation loop
     while (T < max_T) : (T += 1) {
         // the only place that knows T. every stage below reads these names, so
         // none of them has to care. this block moves inside the generation loop
-        const x_buf = x_pool[0 .. T * d];
-        const ln_buf = ln_pool[0 .. T * d];
-        const qkv_buf = qkv_pool[0 .. T * qkv_cols];
-        const score_buf = score_pool[0 .. n_heads * T * T];
-        const probs_buf = probs_pool[0 .. n_heads * T * T];
-        const attent_out_buf = attent_out_pool[0 .. T * d];
-        const atten_proj_buf = atten_proj_pool[0 .. T * d];
-        const ln_2_buf = ln_2_pool[0 .. T * d];
-        const fc_buf = fc_pool[0 .. T * hidden];
-        const gelu_buf = gelu_pool[0 .. T * hidden];
-        const mlp_proj_buf = mlp_proj_pool[0 .. T * d];
-        const x = engine.ops.embed(wte, wpe, ids[0..T], x_buf) catch |err| {
+        const x_buf = st.x_pool[0 .. T * d];
+        const ln_buf = st.ln_pool[0 .. T * d];
+        const qkv_buf = st.qkv_pool[0 .. T * qkv_cols];
+        const score_buf = st.score_pool[0 .. n_heads * T * T];
+        const probs_buf = st.probs_pool[0 .. n_heads * T * T];
+        const attent_out_buf = st.attent_out_pool[0 .. T * d];
+        const atten_proj_buf = st.atten_proj_pool[0 .. T * d];
+        const ln_2_buf = st.ln_2_pool[0 .. T * d];
+        const fc_buf = st.fc_pool[0 .. T * hidden];
+        const gelu_buf = st.gelu_pool[0 .. T * hidden];
+        const mlp_proj_buf = st.mlp_proj_pool[0 .. T * d];
+        const x = engine.ops.embed(mdl.wte, mdl.wpe, ids[0..T], x_buf) catch |err| {
             print("embed failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
 
         // the twelve blocks. identical shapes, their own weights, one buffer set
         // between them: x_buf is the only thing that crosses a block boundary.
-        for (0..conf.n_layer) |l| {
+        for (0..mdl.conf.n_layer) |l| {
             // stage 1: ln_1(x), each row to mean 0 variance 1 then gamma and beta.
             // eps is a caller's argument so ops.zig never learns a gpt-2 number
             const ln_1_w = blocks[l].ln_1_w;
@@ -232,11 +216,9 @@ pub fn main(init: std.process.Init) !void {
             };
         }
 
-        const ln_f_w = try archive.tensor("ln_f.weight");
-        const ln_f_b = try archive.tensor("ln_f.bias");
-
-        const ln_f_buf = ln_f_pool[0 .. T * d];
-        const x_final = engine.ops.layernorm(x, ln_f_w, ln_f_b, ln_eps, ln_f_buf) catch |err| {
+                
+        const ln_f_buf = st.ln_f_pool[0 .. T * d];
+        const x_final = engine.ops.layernorm(x, mdl.ln_f_w, mdl.ln_f_b, ln_eps, ln_f_buf) catch |err| {
             print("layernorm failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
@@ -247,8 +229,8 @@ pub fn main(init: std.process.Init) !void {
         // a (1,d) view, no copy, and it turns 22.9 GMAC of unembedding into 1.2
         const last = try Tensor.init(x_final.data[(T - 1) * d ..][0..d], &.{ 1, d });
 
-        const logits_buf = logits_pool[0..wte.shape[0]];
-        const logits = engine.ops.matmulT(last, wte, logits_buf) catch |err| {
+        const logits_buf = st.logits_pool[0..mdl.wte.shape[0]];
+        const logits = engine.ops.matmulT(last, mdl.wte, logits_buf) catch |err| {
             print("matmulT failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
