@@ -646,3 +646,65 @@ sweeping the number of accumulators
   pixference     21.3 ms/token     46.9 tok/s
   on the table         3.5x
 ```
+
+### 2. it was never about simd
+
+it's not about simd, it's about llvm. it was packing the scalars held in my
+accumulators into vector lanes and then unpacking them again. llvm was
+shuffling in and out, and that is why i will use @Vector.
+
+```
+--prof, 63 decode steps, before anything was changed
+
+  stage                   ms      share     calls     us/call
+  logits              924.27    68.98%        63    14670.94
+  fc                  135.05    10.08%       756      178.64
+  mlp_proj            127.26     9.50%       756      168.33
+  qkv                  83.34     6.22%       756      110.23
+  attn_proj            33.27     2.48%       756       44.01
+  gelu                 18.13     1.35%       756       23.98
+  everything else under 0.4% each
+  total              1339.97          = 21.27 ms/token
+```
+
+```
+all the versions of matmulT, at the unembedding
+(1,768) @ (50257,768)^T, 154.4 mb read per token
+
+                            us/call     GB/s
+  one accumulator             14671      10.5
+  16 scalar accumulators       5843      26.4
+  @Vector(4) x 4             ~2000      ~77     not in the engine yet,
+                                                measured on the same shape
+
+matmul, for comparison, already vectorized by llvm since 12-09
+
+  qkv          64.2 GB/s
+  mlp_proj     56.1
+  attn_proj    53.6
+  fc           52.8
+  the roof     80
+```
+
+```
+the hot loop, instructions that only move values between lanes
+
+                     scalar [16]f32    @Vector(4) x4
+  mov.s                           9                0
+  ld1.s                           4                0
+  ext.16b                         2                0
+
+same loads, same arithmetic, same answer to 5 digits
+40.9 GB/s -> 76.7 GB/s
+```
+
+```
+16 accumulators landed, ids still identical to pytorch
+
+   max-new     before        now     tok/s    speedup
+        32     4.169s     0.459s      69.7       9.1x
+        64    15.058s     0.845s      75.8      17.8x
+       128    58.938s     1.667s      76.8      35.3x
+
+46.9 -> 76.8 tok/s, and 21.27 -> 12.27 ms/token
+```
