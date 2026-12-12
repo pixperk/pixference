@@ -153,6 +153,24 @@ square 512                  512x 512x 512     7.115 ms   37.73 GFLOP/s
 
 Decode is slower per FLOP than prefill, 20.8 against 36.4, because with one token there is no reuse: the whole weight matrix gets read to produce one row. That is the memory-bound regime, visible before a single line of the forward pass exists.
 
+Generation, greedy, `--temp 0`, same prompt, wall clock:
+
+```
+ max-new    seconds      tok/s   ms per token
+      32      4.169       7.68          130
+      64     15.058       4.25          235
+     128     58.938       2.17          461
+```
+
+Double the length, quadruple the total and double the per-token cost. That is
+`O(n^2)` total and `O(n)` per token, because there is no KV cache yet: step `t`
+re-runs the entire prefix, so it costs `t` times one token's work. The 128 token
+run spends 723 GMAC to produce 128 tokens.
+
+A cache makes a decode step cost the same at step 3 and step 128, about 124
+MMAC. The prediction, recorded before the work: **59 seconds becomes 2 or 3, and
+the `ms per token` column stops climbing.**
+
 Loading, measured with a warm page cache:
 
 ```
