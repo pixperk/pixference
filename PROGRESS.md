@@ -708,3 +708,81 @@ same loads, same arithmetic, same answer to 5 digits
 
 46.9 -> 76.8 tok/s, and 21.27 -> 12.27 ms/token
 ```
+
+### 3. the vector version
+
+now when we use vectors, llvm does not have to run extra instructions to pack
+in and out, which is what the hot loop was doing when i used the simple
+accumulator loop.
+
+```
+all three versions of matmulT in the engine
+(1,768) @ (50257,768)^T, 154.4 mb read, 63 decode steps
+
+                           us/call     GB/s    share of decode
+  one accumulator            14671     10.5         68.98%
+  16 scalar accumulators      5843     26.4         46.55%
+  @Vector(4) x 4              2132     73.0         24.68%
+
+10.5 -> 26.4 -> 73.0 GB/s, and the roof is 80
+```
+
+```
+--prof after the vector version, 63 decode steps
+
+  stage                   ms      share     calls     us/call
+  logits              134.32    24.68%        63     2132.11
+  fc                  133.56    24.55%       756      176.67
+  mlp_proj            125.75    23.11%       756      166.34
+  qkv                  82.04    15.08%       756      108.52
+  attn_proj            33.05     6.07%       756       43.71
+  gelu                 18.07     3.32%       756       23.90
+  embed                 4.60     0.85%        63       73.01
+  scores                4.20     0.77%       756        5.56
+  attn_out              3.38     0.62%       756        4.47
+  split                 1.34     0.25%       756        1.77
+  softmax               1.20     0.22%       756        1.58
+  ln_1                  0.80     0.15%       756        1.06
+  ln_2                  0.77     0.14%       756        1.02
+  fc_bias               0.33     0.06%       756        0.44
+  qkv_bias              0.26     0.05%       756        0.35
+  attn_proj_bias        0.17     0.03%       756        0.23
+  mlp_proj_bias         0.14     0.03%       756        0.18
+  ln_f                  0.06     0.01%        63        0.96
+  resid_2               0.05     0.01%       756        0.07
+  resid_1               0.05     0.01%       756        0.07
+  total               544.16          = 8.64 ms/token
+
+logits is no longer the biggest line. fc is
+```
+
+```
+the four matmul calls, which llvm vectorized on its own back on 12-09
+
+                us/call      MB     GB/s
+  qkv            108.52     7.08     65.0
+  mlp_proj       166.34     9.44     56.5
+  attn_proj       43.71     2.36     53.7
+  fc             176.67     9.44     53.0
+  the roof                           80
+```
+
+```
+128 greedy tokens, same prompt, ids identical to pytorch at every stage
+
+                        seconds   ms/token    tok/s
+  before the cache       58.938      460.5      2.2
+  kv cache                2.732       21.3     46.9
+  16 scalar accumulators  1.667       13.0     76.8
+  @Vector(4) x 4          1.212        9.5    105.6
+
+  48.6x on the day, from 2.2 to 105.6 tokens a second
+```
+
+```
+495 mb read per decode token, roof 80 GB/s
+
+  the floor      6.0 ms/token    165 tok/s
+  pixference     9.5 ms/token    105.6 tok/s
+  left on it          1.6x
+```

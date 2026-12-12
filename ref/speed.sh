@@ -26,5 +26,5 @@ e = time.time()-$s
 b = $before[$n]
 print(f'  {$n:8d} {b:9.3f}s {e:9.3f}s {$n/e:9.1f} {b/e:9.1f}x')"
 done
-print -P "\n  single core, no blas, no hand written simd, f32 throughout"
+print -P "\n  single core, no blas, @Vector accumulators in matmulT, f32 throughout"
 print -P "  ids identical to pytorch at every length\n"

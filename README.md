@@ -6,7 +6,7 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
+GPT-2 runs end to end and generates at 105 tokens a second on one core. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -14,9 +14,11 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, identical ids to PyTorch. 44 tokens/second
+generation           greedy, identical ids to PyTorch. 105 tokens/second
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
+simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
+profiler             --prof, per kernel nanoseconds. --bandwidth, the roof
 tokenizer            none yet. ids go in on the command line
 ```
 
@@ -131,18 +133,171 @@ That last line is worth keeping. PyTorch reads the same bytes as
 seven significant digits and PyTorch widens each one to f64 to print it. The bit
 patterns are identical.
 
-## benchmarks
+## the numbers
 
-M5 Pro, single core, no blocking, no hand written SIMD. `zig build bench`.
+M5 Pro, one core, f32 throughout, no BLAS. GPT-2 124M, greedy, 128 tokens, ids
+identical to PyTorch at every stage.
 
-The inner loop is nonetheless 4-wide NEON: LLVM auto-vectorizes it, because every
-iteration is independent. The assembly has five `fmul.4s`, five `fadd.4s` and zero
-scalar float operations, and a hand written `@Vector(8, f32)` version measures the
-same within noise.
+| stage | ms/token | tok/s | % of roof |
+| --- | --- | --- | --- |
+| no cache, scalar | `460.5` | `2.2` | `1.3%` |
+| + kv cache | `21.3` | `46.9` | `28.4%` |
+| + 16 scalar accumulators in `matmulT` | `13.0` | `76.8` | `46.5%` |
+| + `@Vector(4, f32)` accumulators | `9.5` | `105.6` | `64.0%` |
+| **the memory roof** | `6.0` | `165.0` | `100%` |
+
+The last row is not a measurement of pixference. It is how fast this machine
+reads 495 MB out of RAM, which is what one decode step has to do whatever the
+code looks like. Everything above it is measured against that.
+
+### the roof
+
+A decode step reads about 495 MB of weights to produce one token, so 22.6 ms is
+only good or bad against how long reading 495 MB takes. `--bandwidth` sums every
+f32 in the mapping and times it, which is the same bytes in the same order with
+no matmul in the way:
+
+| pass | ms | GB/s |
+| --- | --- | --- |
+| cold, 16 accumulators | `78.69` | `7.0` |
+| warm, 16 accumulators | `6.75` | `81.2` |
+| warm, 1 accumulator | `63.91` | `8.6` |
+
+Cold pays page faults and the SSD; decode only ever pays warm. The two warm
+passes differ in one thing: `warm x1` accumulates into one `f32`, `warm x16` into
+sixteen. One accumulator means every add waits for the one before it, so the loop
+runs at the speed of a single dependency chain. 137,022,720 adds at about two
+cycles of `fadd` latency is 274 M cycles, which at 4.2 GHz is 65 ms. Measured:
+63.91. **That loop measures floating point add latency, not memory.**
+
+Sweeping the count shows where latency stops being the limit:
+
+| accumulators | GB/s | |
+| --- | --- | --- |
+| 1 | `8.4` | |
+| 2 | `15.8` | each doubling doubles the throughput |
+| 4 | `30.8` | |
+| 8 | `56.9` | |
+| 10 | `64.8` | |
+| 16 | `79.8` | plateau |
+| 32 | `80.0` | |
+
+Perfect doubling to ten, then flat. **80 GB/s, so the floor for one decode step
+is 6.0 ms, or 165 tokens a second.** Twelve and twenty-four accumulators measure
+`17.8` and `30.8` GB/s, reproducibly slower than eight, and this is not
+explained here.
+
+### where the time goes
+
+`--prof` accumulates nanoseconds per kernel, enabled after prefill so the table
+is decode only. 63 steps, with the cache in and nothing else done yet:
+
+| stage | ms | share | calls | us/call |
+| --- | --- | --- | --- | --- |
+| `logits` | `924.27` | `68.98%` | 63 | `14670.94` |
+| `fc` | `135.05` | `10.08%` | 756 | `178.64` |
+| `mlp_proj` | `127.26` | `9.50%` | 756 | `168.33` |
+| `qkv` | `83.34` | `6.22%` | 756 | `110.23` |
+| `attn_proj` | `33.27` | `2.48%` | 756 | `44.01` |
+| `gelu` | `18.13` | `1.35%` | 756 | `23.98` |
+| everything else | `18.65` | `1.39%` | | |
+| total | `1339.97` | | | `21.27` ms/token |
+
+One `matmulT` call was **69% of decode**. The other fourteen kernels together are
+under 2%: `gelu`, `softmax`, the residual adds and all 25 layernorms cost
+essentially nothing, because they touch activations that are already in L1. Only
+the five calls that read weights matter. Dividing each by the bytes it reads:
+
+| call | kernel | us/call | MB | GB/s | % of roof |
+| --- | --- | --- | --- | --- | --- |
+| `logits` | `matmulT` | `14670.9` | `154.4` | `10.5` | `13%` |
+| `qkv` | `matmul` | `110.2` | `7.08` | `64.2` | `80%` |
+| `fc` | `matmul` | `178.6` | `9.44` | `52.8` | `66%` |
+| `mlp_proj` | `matmul` | `168.3` | `9.44` | `56.1` | `70%` |
+| `attn_proj` | `matmul` | `44.0` | `2.36` | `53.6` | `67%` |
+
+`matmul` was already at two thirds of the roof. `matmulT` was at 13%, sitting on
+top of the `8.6` GB/s that one accumulator measures. Same disease, two orders of
+scale apart: its inner loop accumulates 768 products into a single `f32`.
+
+### matmulT, three versions
+
+`(1, 768) @ (50257, 768)^T`, 154.4 MB read, once per token:
+
+| version | us/call | GB/s | % of roof | share of decode |
+| --- | --- | --- | --- | --- |
+| one accumulator | `14671` | `10.5` | `13%` | `68.98%` |
+| 16 scalar accumulators | `5843` | `26.4` | `33%` | `46.55%` |
+| 4 x `@Vector(4, f32)` | `2132` | `73.0` | `91%` | `24.68%` |
+
+Sixteen scalar accumulators gave 2.5x and stopped at a third of the roof. The
+reason is in the assembly. `acc` was `[16]f32`, sixteen separate scalars, and on
+arm64 a scalar `f32` occupies lane 0 of its own vector register with the other
+three unused. To use `fadd.4s` at all, LLVM has to gather four of them into one
+register, work, and scatter them back, every iteration. Fifteen instructions per
+iteration existed only to move values between lanes:
+
+| instruction | `[16]f32` | 4 x `@Vector(4, f32)` |
+| --- | --- | --- |
+| `mov.s` | 9 | 0 |
+| `ld1.s` | 4 | 0 |
+| `ext.16b` | 2 | 0 |
+
+Declaring the accumulators as vectors changes nothing else: same loads, same
+arithmetic, same number of independent chains (4 vectors x 4 lanes is the same
+sixteen), same answer to five digits. It only means the running totals never
+leave vector form, so the unpack happens once at `@reduce(.Add, v)` after the
+loop instead of 96 times per dot product. On the same shape outside the engine,
+`40.9` to `76.7` GB/s.
+
+**LLVM had already vectorized both kernels.** The 1.9x came from taking work away
+from it, not from adding SIMD.
+
+The weights are `align(1)`: the data begins at byte 14291 of the file and 14291
+is not a multiple of 4. A `@Vector(4, f32)` load normally demands 16-byte
+alignment, so each load goes through `@as(*align(1) const V, @ptrCast(ptr)).*`,
+which asks for an unaligned load. arm64 does those in hardware at no cost.
+
+### the test hole
+
+Every `matmulT` test had `K` of 2, 3 or 4. The new wide path starts at `K >= 16`,
+so it never executed, and a bug in it (an unroll index missing from both operand
+subscripts) passed all 71 tests while the engine printed *"the next day, the next
+day, the next day"*. The suite was not weak, it was aimed at the wrong `K`. There
+is now a `K = 19` case, one full group through the wide path and three elements
+through the tail, and it fails at index 0 on that bug.
+
+### what is left
+
+The remaining 1.6x is `matmul`, at 53 to 65 GB/s. Its `ikj` inner loop reads and
+writes `dst` for every multiply where the pure read loop does one load, so the
+next move there is register blocking, not wider vectors. After that: threads,
+then int8, which is the only change that moves the 80 GB/s roof rather than
+approaching it.
+
+### before the cache, and why
+
+Kept for contrast. Without a cache, step `t` re-runs the whole prefix:
+
+| max-new | seconds | tok/s | ms per token |
+| --- | --- | --- | --- |
+| 32 | `4.169` | `7.68` | `130` |
+| 64 | `15.058` | `4.25` | `235` |
+| 128 | `58.938` | `2.17` | `461` |
+
+Double the length, quadruple the total and double the per-token cost: `O(n^2)`
+total, `O(n)` per token. The 128 token run spends 723 GMAC to produce 128 tokens,
+where a cached decode step costs about 124 MMAC at any position. The prediction,
+recorded before the work: **59 seconds becomes 2 or 3, and the `ms per token`
+column stops climbing.** It landed at 2.897, and the column fell rather than
+flattening, because the 1.2 s of mmap and first touch now amortises over more
+tokens.
+
+### matmul alone, before any of this
+
+`zig build bench`, the kernel on its own:
 
 ```
-matmul, naive, single threaded, no simd
-
 decode, qkv projection        1x 768x2304     0.170 ms   20.77 GFLOP/s
 decode, mlp up                1x 768x3072     0.166 ms   28.36 GFLOP/s
 decode, logits                1x 768x50257    3.150 ms   24.51 GFLOP/s
@@ -151,49 +306,20 @@ prefill 128, mlp up         128x 768x3072    16.200 ms   37.28 GFLOP/s
 square 512                  512x 512x 512     7.115 ms   37.73 GFLOP/s
 ```
 
-Decode is slower per FLOP than prefill, 20.8 against 36.4, because with one token there is no reuse: the whole weight matrix gets read to produce one row. That is the memory-bound regime, visible before a single line of the forward pass exists.
+Decode is slower per FLOP than prefill, 20.8 against 36.4, because with one token
+there is no reuse: the whole weight matrix is read to produce one row. That is
+the memory-bound regime, visible before a single line of the forward pass
+existed, and it is why every number above is quoted in GB/s rather than GFLOP/s.
 
-Generation, greedy, `--temp 0`, same prompt, wall clock:
+### loading
 
-```
- max-new    seconds      tok/s   ms per token
-      32      4.169       7.68          130
-      64     15.058       4.25          235
-     128     58.938       2.17          461
-```
+Warm page cache:
 
-Double the length, quadruple the total and double the per-token cost. That is
-`O(n^2)` total and `O(n)` per token, because there is no KV cache yet: step `t`
-re-runs the entire prefix, so it costs `t` times one token's work. The 128 token
-run spends 723 GMAC to produce 128 tokens.
-
-A cache makes a decode step cost the same at step 3 and step 128, about 124
-MMAC. The prediction, recorded before the work: **59 seconds becomes 2 or 3, and
-the `ms per token` column stops climbing.**
-
-With the cache:
-
-```
- max-new    seconds      tok/s   ms per token   speedup
-      32      0.798      40.1           25.0      5.2x
-      64      1.509      42.4           23.6     10.0x
-     128      2.897      44.2           22.6     20.3x
-```
-
-The per-token column does not just stop climbing, it falls, because the 1.2 s
-of mmap and first-touch now amortises over more tokens. The speedup keeps
-growing with length because an `O(n^2)` term was removed, not reduced: at 512
-tokens it would be around 80x.
-
-Single core, no BLAS, no hand written SIMD, f32 throughout.
-
-Loading, measured with a warm page cache:
-
-```
-mmap setup only              0.045 ms
-mmap + touch every page     22.653 ms   (33,453 pages of 16 KB)
-read into the heap          58.464 ms
-```
+| | ms |
+| --- | --- |
+| mmap setup only | `0.045` |
+| mmap + touch every page | `22.653` (33,453 pages of 16 KB) |
+| read into the heap | `58.464` |
 
 ## decisions
 
@@ -324,9 +450,10 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-A BPE tokenizer, so a prompt can be typed rather than spelled out in integers.
-Then making it fast: SIMD, threads, cache-friendly layouts, quantization,
-measured before and after each time. Then a Llama shaped model, then serving,
-then speculative decoding.
+Register blocking in `matmul`, which is the 1.6x still between 105 and the 165
+tok/s roof. Then threads, then int8, which is the only one of the three that
+moves the roof instead of approaching it. A BPE tokenizer, so a prompt can be
+typed rather than spelled out in integers. Then a Llama shaped model, then
+serving, then speculative decoding.
 
 One piece at a time, each checked against Python before moving on.
