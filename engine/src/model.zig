@@ -1,3 +1,7 @@
+//! gpt-2 as data: Block holds one layer's twelve tensors, Model the whole
+//! stack, State the activations and the kv cache. Model is const and shared,
+//! State is per sequence, which is what lets two of them share one mapping.
+
 const std = @import("std");
 const tensors = @import("tensors.zig");
 const Tensor = tensors.Tensor;
@@ -201,14 +205,14 @@ pub const Model = struct {
     }
 };
 
-// the mutable half: one wave of activations. sized by max_T once, then sliced
+// the mutable half: one wave of activations, plus the kv cache. sized by max_T once, then sliced
 pub const State = struct {
     max_T: u64, // the cache stride is l * max_T * d, so State has to know it
     x_pool: []f32,
     ln_pool: []f32,
     qkv_pool: []f32,
-    q_pool: []f32,
-    k_pool: []f32,
+    q_pool: []f32, // scratch, only the new rows
+    k_pool: []f32, // the cache: n_layers * max_T * d
     v_pool: []f32,
     score_pool: []f32,
     probs_pool: []f32,

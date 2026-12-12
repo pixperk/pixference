@@ -1,7 +1,7 @@
-//! one block of gpt-2, stage by stage, against ref/trace_output.txt.
+//! the cli: flags, token ids, and the generation loop.
 //!
-//! a flat script on purpose: when a stage is wrong the one above it is still
-//! on screen. it becomes a forward() with reused buffers at twelve blocks.
+//! prefill once, then one token at a time. everything that computes
+//! anything lives in model.zig and ops.zig.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -79,22 +79,24 @@ pub fn main(init: std.process.Init) !void {
     );
     defer smp.deinit(arena);
 
-    // one wave of activations, sized by max_T once and sliced to T each step
+    // one wave of activations plus the kv cache, sized by max_T once
     var st = try engine.model.State.init(arena, &mdl, max_T);
     defer st.deinit(arena);
 
     const stop_token_id = mdl.conf.eos_token_id;
 
-    var pos: u64 = 0;
-    var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0); //prefill
-    pos = prompt_len;
-    //generation loop
+    // the whole prompt in one pass, filling the cache at 0..prompt_len
+    var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0);
+
+    // ids[pos] is at position pos. one token in, one token out, cache grows
+    var pos = prompt_len;
     while (pos < max_T) : (pos += 1) {
         const next = try smp.sample(logits_row);
         if (next == stop_token_id) break;
         print("\nnext token -> {d}\n", .{next});
         ids[pos] = next;
-        if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos); //decode
+        // the guard skips one wasted pass on the last iteration
+        if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos);
     }
 }
 const Tensor = engine.tensors.Tensor;
