@@ -67,7 +67,6 @@ pub fn main(init: std.process.Init) !void {
     // reading later and nothing else has to change.
     const prompt_len = opt.n_prompt;
     const max_T = prompt_len + opt.max_new; // what the buffers are sized by
-    var T = prompt_len; // how many tokens are real right now
     const ids = opt.ids;
 
     var smp = try engine.sampler.Sampler.init(
@@ -86,15 +85,16 @@ pub fn main(init: std.process.Init) !void {
 
     const stop_token_id = mdl.conf.eos_token_id;
 
+    var pos: u64 = 0;
+    var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0); //prefill
+    pos = prompt_len;
     //generation loop
-    while (T < max_T) : (T += 1) {
-        const logits_row = try mdl.forward(&st, ids[0..T]);
-
+    while (pos < max_T) : (pos += 1) {
         const next = try smp.sample(logits_row);
-
         if (next == stop_token_id) break;
         print("\nnext token -> {d}\n", .{next});
-        ids[T] = next;
+        ids[pos] = next;
+        if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos); //decode
     }
 }
 const Tensor = engine.tensors.Tensor;
