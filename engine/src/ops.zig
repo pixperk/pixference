@@ -65,21 +65,16 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     return tensors.Tensor.init(dst, &.{ M, N });
 }
 
-// a (M,K) @ b (N,K)^T -> dst (M,N). b stays as stored, so no 154 mb transpose
-pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
-    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
-    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
-    // the one guard matmul does differently: k is b's columns, not its rows
-    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
-    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
-
+fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, id: usize, n: usize) void {
     const M = a.shape[0];
     const N = b.shape[0];
     const K = a.shape[1];
 
     for (0..M) |i| {
         const a_off = i * K;
-        for (0..N) |j| {
+        const j0 = id * N / n;
+        const j1 = (id + 1) * N / n;
+        for (j0..j1) |j| {
             const b_off = j * K;
             var acc: [4]V = @splat(@splat(0));
             var k: usize = 0;
@@ -99,8 +94,19 @@ pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
             dst[i * N + j] = sum;
         }
     }
+}
 
-    return Tensor.init(dst, &.{ M, N });
+// a (M,K) @ b (N,K)^T -> dst (M,N). b stays as stored, so no 154 mb transpose
+pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
+    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    // the one guard matmul does differently: k is b's columns, not its rows
+    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
+
+    matmulTSlice(a, b, dst, 0, 1);
+
+    return Tensor.init(dst, &.{ a.shape[0], b.shape[0] });
 }
 
 // -------------------------------------------------------------------------

@@ -21,6 +21,7 @@ pub const Pool = struct {
     // monotonic, never reset: no window where it holds the wrong round's count
     done: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
+    target: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, n: usize) !*Pool {
         if (n == 0) return error.invalidSize;
@@ -58,6 +59,7 @@ pub const Pool = struct {
             my_gen = self.gen.load(.acquire);
             const job = self.job.?;
             job.func(job.ctx, id, self.n);
+            _ = self.done.fetchAdd(1, .release);
         }
 
         return;
@@ -71,6 +73,15 @@ pub const Pool = struct {
         }
         self.gpa.free(self.threads);
         self.gpa.destroy(self);
+    }
+
+    pub fn run(self: *Pool, job: Job) void {
+        // before the bump: the release store below is what publishes it. no test catches this
+        self.job = job;
+        self.target += self.n - 1;
+        _ = self.gen.fetchAdd(1, .release);
+        job.func(job.ctx, 0, self.n); //main
+        while (self.done.load(.acquire) < self.target) std.atomic.spinLoopHint();
     }
 };
 
@@ -88,6 +99,61 @@ test "pool: n of 1 spawns nothing, main is the only thread" {
 
 test "pool: n of 0 is refused" {
     try std.testing.expectError(error.invalidSize, Pool.init(std.testing.allocator, 0));
+}
+
+test "pool: a thousand rounds, every slice accounted for" {
+    const Shared = struct {
+        hits: std.atomic.Value(u64) = .init(0),
+        fn bump(ctx: *anyopaque, id: usize, n: usize) void {
+            _ = id;
+            _ = n;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.hits.fetchAdd(1, .monotonic);
+        }
+    };
+
+    for ([_]usize{ 1, 2, 4, 8 }) |n| {
+        const p = try Pool.init(std.testing.allocator, n);
+        defer p.deinit();
+        var shared: Shared = .{};
+        for (0..1000) |_| p.run(.{ .func = Shared.bump, .ctx = &shared });
+        // n slices a round, main included. a leaky barrier lands short, and short by a different amount each run
+        try std.testing.expectEqual(@as(u64, 1000 * n), shared.hits.load(.acquire));
+    }
+}
+
+test "pool: run does not return before every slice is written" {
+    const Shared = struct {
+        buf: []usize,
+        round: usize = 0,
+        fn fill(ctx: *anyopaque, id: usize, n: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // the same split matmulTSlice uses: no gaps, no overlap, remainder included
+            const lo = id * self.buf.len / n;
+            const hi = (id + 1) * self.buf.len / n;
+            for (self.buf[lo..hi]) |*x| x.* = self.round;
+        }
+    };
+
+    for ([_]usize{ 1, 3, 5 }) |n| {
+        const p = try Pool.init(std.testing.allocator, n);
+        defer p.deinit();
+        // two contexts, alternating: a worker that reads last round's job writes
+        // into the other buffer and leaves this one stale
+        var bufs: [2][]usize = undefined;
+        for (&bufs) |*b| b.* = try std.testing.allocator.alloc(usize, 50257);
+        defer for (bufs) |b| std.testing.allocator.free(b);
+        for (bufs) |b| @memset(b, 0);
+        var shared: [2]Shared = .{ .{ .buf = bufs[0] }, .{ .buf = bufs[1] } };
+
+        for (1..200) |r| {
+            const cur = &shared[r % 2];
+            cur.round = r;
+            p.run(.{ .func = Shared.fill, .ctx = cur });
+            // any stale slot means main read the buffer before a worker finished it
+            for (cur.buf) |x| try std.testing.expectEqual(r, x);
+        }
+    }
 }
 
 test "pool: twenty rounds, no deadlock and no leak" {
