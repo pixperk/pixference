@@ -17,8 +17,8 @@ pub fn main(init: std.process.Init) !void {
 
     const tensor_path = args[1];
     const opt = try parseArgs(arena, args);
-    print("seed {d}  temperature {d:.2}  top-k {d}  top-p {d:.2}  max-new {d}\n", .{
-        opt.seed, opt.temperature, opt.top_k, opt.top_p, opt.max_new,
+    print("seed {d}  temperature {d:.2}  top-k {d}  top-p {d:.2}  max-new {d}  threads {d}\n", .{
+        opt.seed, opt.temperature, opt.top_k, opt.top_p, opt.max_new, opt.threads,
     });
 
     // mmap, not read: the 548 MB is paged in on demand and every tensor below
@@ -119,8 +119,15 @@ pub fn main(init: std.process.Init) !void {
 
     const stop_token_id = mdl.conf.eos_token_id;
 
+    // one pool for the whole run. 1 thread means no pool, so nothing spins
+    const pool: ?*engine.pool.Pool = if (opt.threads > 1)
+        try engine.pool.Pool.init(arena, opt.threads)
+    else
+        null;
+    defer if (pool) |p| p.deinit();
+
     // the whole prompt in one pass, filling the cache at 0..prompt_len
-    var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0);
+    var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0, pool);
 
     // enabled after prefill, so the table is decode only
     if (opt.prof) engine.prof.enable(io);
@@ -133,7 +140,7 @@ pub fn main(init: std.process.Init) !void {
         print("\nnext token -> {d}\n", .{next});
         ids[pos] = next;
         // the guard skips one wasted pass on the last iteration
-        if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos);
+        if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos, pool);
     }
 
     if (opt.prof) engine.prof.report();
@@ -152,6 +159,7 @@ const Opts = struct {
     n_prompt: usize = 0,
     bandwidth: bool = false, // measure the mapping read speed, do not generate
     prof: bool = false, // per kernel timings, printed at exit
+    threads: usize = 1, // total threads including main, 1 means no pool
 };
 
 fn usage() noreturn {
@@ -163,7 +171,8 @@ fn usage() noreturn {
     print("  --seed N      rng seed, so a run can be repeated    (default 42)\n", .{});
     print("  --max-new N   how many tokens to generate           (default 32)\n", .{});
     print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
-    print("  --prof        per kernel timings, printed at exit\n\n", .{});
+    print("  --prof        per kernel timings, printed at exit\n", .{});
+    print("  --threads N   total threads including main, 1 is serial  (default 1)\n\n", .{});
     print("  engine $PIX_WEIGHTS --temp 0 1169 3797 3332    (\"the cat sat\", greedy)\n", .{});
     std.process.exit(1);
 }
@@ -208,6 +217,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.seed = std.fmt.parseInt(u64, v, 10) catch usage();
         } else if (std.mem.eql(u8, a, "--max-new")) {
             o.max_new = std.fmt.parseInt(usize, v, 10) catch usage();
+        } else if (std.mem.eql(u8, a, "--threads")) {
+            o.threads = std.fmt.parseInt(usize, v, 10) catch usage();
         } else {
             print("unknown option {s}\n\n", .{a});
             usage();
@@ -221,6 +232,10 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
     }
     if (o.max_new == 0) {
         print("--max-new must be at least 1\n\n", .{});
+        usage();
+    }
+    if (o.threads == 0) {
+        print("--threads must be at least 1\n\n", .{});
         usage();
     }
 
