@@ -8,6 +8,7 @@ pub const conf = @import("config.zig");
 pub const sampler = @import("sampler.zig");
 pub const model = @import("model.zig");
 pub const prof = @import("prof.zig");
+pub const pool = @import("pool.zig");
 
 // `pub const x = @import(...)` is a LAZY declaration: Zig only analyses it when
 // something uses it, so on its own it does not make that file's tests run.
@@ -23,4 +24,5 @@ test {
     _ = sampler;
     _ = model;
     _ = prof;
+    _ = pool;
 }
