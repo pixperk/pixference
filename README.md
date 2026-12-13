@@ -6,7 +6,7 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates at 105 tokens a second on one core. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
+GPT-2 runs end to end and generates at 114 tokens a second on three threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -14,10 +14,11 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, identical ids to PyTorch. 105 tokens/second
+generation           greedy, identical ids to PyTorch. 114 tokens/second
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
+threads              a spinning pool, matmulT split by column. --threads N
 profiler             --prof, per kernel nanoseconds. --bandwidth, the roof
 tokenizer            none yet. ids go in on the command line
 ```
@@ -35,8 +36,9 @@ cd ref && ./.venv/bin/python -I peek.py
 export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/*/model.safetensors | head -1)
 
 cd engine
-zig build && ./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
-zig build test     # 98 tests
+# -Doptimize matters: Debug is 31x slower, 3.3 tok/s against 114
+zig build -Doptimize=ReleaseFast && ./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
+zig build test     # 120 tests
 zig build bench    # always ReleaseFast
 ```
 
@@ -135,20 +137,25 @@ patterns are identical.
 
 ## the numbers
 
-M5 Pro, one core, f32 throughout, no BLAS. GPT-2 124M, greedy, 128 tokens, ids
-identical to PyTorch at every stage.
+M5 Pro, f32 throughout, no BLAS. GPT-2 124M, greedy, 128 tokens, ids identical
+to PyTorch at every stage.
 
-| stage | ms/token | tok/s | % of roof |
+| stage | ms/token | tok/s | % of one-core roof |
 | --- | --- | --- | --- |
 | no cache, scalar | `460.5` | `2.2` | `1.3%` |
 | + kv cache | `21.3` | `46.9` | `28.4%` |
 | + 16 scalar accumulators in `matmulT` | `13.0` | `76.8` | `46.5%` |
-| + `@Vector(4, f32)` accumulators | `9.5` | `105.6` | `64.0%` |
-| **the memory roof** | `6.0` | `165.0` | `100%` |
+| + `@Vector(4, f32)` accumulators | `9.51` | `105.2` | `63.8%` |
+| + `matmulT` across 3 threads | `8.75` | `114.3` | `69.3%` |
+| **one core, 80 GB/s** | `6.0` | `165` | `100%` |
+| **three threads, 172 GB/s** | `2.88` | `347` | |
 
-The last row is not a measurement of pixference. It is how fast this machine
-reads 495 MB out of RAM, which is what one decode step has to do whatever the
-code looks like. Everything above it is measured against that.
+The last two rows are not measurements of pixference. They are how fast this
+machine reads 495 MB out of RAM, which is what one decode step has to do whatever
+the code looks like. Everything above is measured against that.
+
+Threading raised the ceiling more than it raised the floor: 105 to 114 is 8.7%,
+but the roof went from 165 to 347, so the headroom went from 1.6x to 3x.
 
 ### the roof
 
@@ -258,6 +265,88 @@ is not a multiple of 4. A `@Vector(4, f32)` load normally demands 16-byte
 alignment, so each load goes through `@as(*align(1) const V, @ptrCast(ptr)).*`,
 which asks for an unaligned load. arm64 does those in hardware at no cost.
 
+### threads
+
+`matmulT` splits by output column. Worker `id` of `n` computes `dst[j]` for `j`
+in `[id*N/n, (id+1)*N/n)`, and each `dst[j]` is an independent dot product over
+one contiguous row of the weight matrix. Nothing is shared and nothing is
+reduced, so the whole parallelisation is the loop bound.
+
+| threads | ms/token | tok/s | |
+| --- | --- | --- | --- |
+| 1 | `9.51` | `105.2` | |
+| 2 | `8.90` | `112.3` | |
+| 3 | `8.75` | `114.3` | peak |
+| 4 | `8.79` | `113.7` | |
+| 5 | `9.04` | `110.6` | |
+| 6 | `9.10` | `109.9` | |
+| 8 | `9.46` | `105.7` | back to serial |
+
+Three is also where a bare bandwidth test peaks: summing 1 GB with 16 vector
+chains per thread gives `77.2` GB/s on one thread, `171.9` on three, and only
+`227.1` on fifteen. **Threads buy a share of one memory controller, not cores.**
+
+The kernel itself did better than the end-to-end number suggests:
+
+| | us/call | GB/s on 154.4 MB | share of decode |
+| --- | --- | --- | --- |
+| 1 thread | `2172` | `71.1` | `24.52%` |
+| 3 threads | `1048` | `147.3` | `13.37%` |
+
+`147.3` GB/s is 86% of what three threads can do at all. `logits` is no longer
+the largest line; `fc` is, at `28.60%`, and the four `matmul` calls now add up to
+**80.1% of decode** with none of them threaded.
+
+### why the pool spins
+
+Spawning is too slow to do per call. 200 rounds of `spawn` plus `join` with an
+empty body:
+
+| threads | us per round |
+| --- | --- |
+| 1 | `41.1` |
+| 2 | `36.0` |
+| 4 | `62.2` |
+| 5 | `75.0` |
+| 8 | `120.7` |
+
+A decode token makes 49 matmul calls, so 49 x 75 us is `3.7` ms of a `9.5` ms
+token spent hiring threads. The pool therefore spawns `n - 1` workers once at
+startup and never again. Each worker spins on a generation counter: `gen` counts
+jobs handed out, every worker keeps a private `my_gen`, and work owed is the gap
+between them. One writer, many readers, a private bookmark each, so claiming a
+job writes nothing anyone else can see.
+
+Zig does have channels, `std.Io.Queue`, with `close()` in place of Go's `select`.
+Waking three workers and waiting for all three, 20000 rounds:
+
+| | us per round | ms per token | of a 9.5 ms token | of a 1.3 ms token |
+| --- | --- | --- | --- | --- |
+| `std.Io.Queue` | `11.943` | `0.585` | `6.0%` | `45%` |
+| `gen`/`done` spin | `0.260` | `0.013` | `0.13%` | `1.0%` |
+
+The 12 us is not Zig being slow, it is the price of having been asleep: an empty
+`getOne` parks the thread, and waking a parked thread is a kernel round trip.
+6% of today's token is survivable, but the whole point of threading is to reach
+the quantized token, and there a channel eats nearly half of it.
+
+Spinning is not free either. Adding workers makes the **unthreaded** kernels
+slower, because every worker burns a core on `isb` for the 88% of a token when
+`matmulT` is not running:
+
+| threads | `logits` us | `fc` us | `mlp_proj` us | `qkv` us |
+| --- | --- | --- | --- | --- |
+| 1 | `2372.88` | `195.98` | `184.25` | `123.44` |
+| 3 | `1131.29` | `198.60` | `186.75` | `122.81` |
+| 8 | `795.75` | `223.55` | `216.28` | `132.38` |
+| 12 | `755.29` | `234.34` | `226.97` | `137.59` |
+
+`matmulT` keeps scaling to twelve threads, where `755` us is `204.5` GB/s against
+the chip's `227` ceiling. But `fc` gets 19% slower, `mlp_proj` 23%, `qkv` 11%.
+Going from three threads to twelve saves `0.38` ms on `logits` and loses `1.09`
+ms everywhere else. **More threads only pay once `matmul` is threaded too**,
+because then there is no long serial stretch left to tax.
+
 ### the test hole
 
 Every `matmulT` test had `K` of 2, 3 or 4. The new wide path starts at `K >= 16`,
@@ -269,11 +358,19 @@ through the tail, and it fails at index 0 on that bug.
 
 ### what is left
 
-The remaining 1.6x is `matmul`, at 53 to 65 GB/s. Its `ikj` inner loop reads and
-writes `dst` for every multiply where the pure read loop does one load, so the
-next move there is register blocking, not wider vectors. After that: threads,
-then int8, which is the only change that moves the 80 GB/s roof rather than
-approaching it.
+`matmul` is 80% of decode and is not threaded. Splitting its `j` loop is the same
+access pattern as tiling by `j`, which measured `36.3` GB/s against the current
+loop's `56.5`, so the obvious split is the one already known to be slow.
+Splitting `k` instead, with a per-thread partial sum and a reduction at the end,
+is the accumulator trick one level up and is the candidate worth measuring.
+
+If `matmul` reached the three-thread roof, 339.6 MB at 171.9 GB/s is `1.98` ms
+instead of today's `6.28`, putting a token near `4.45` ms and `225` tok/s. That
+is arithmetic, not a measurement.
+
+After that, int8: the only change that moves the roof rather than approaching
+it. `q8_0` is 34 bytes per 32 weights, so `3.76x` not `4x`, and it takes a decode
+token from 495 MB to 131.6 MB.
 
 ### before the cache, and why
 
@@ -376,6 +473,14 @@ same distribution as dividing every survivor by it, in one multiply instead of
 
 **One set of scratch buffers for all twelve blocks.** Every block has identical shapes, so block 0 sizes them all: ten allocations instead of a hundred and twenty. The residual stream is a single buffer that each block edits in place.
 
+**A spinning pool, not `std.Io.Queue`.** The channel version is shorter code and needs no memory ordering at all, since `close()` replaces the stop flag and the queue does the publishing. It costs `11.9` us a round against `0.26`, which is 6% of today's token and 45% of a quantized one. Measured before choosing, and the chosen side has the worse code.
+
+**The split is `(id+1)*N/n`, never `j0 + N/n`.** The second form drops the remainder: at `N = 50257` and four threads it silently skips one logit, which would almost never change an argmax and so would pass every test. The first form has no gaps and no overlap by construction.
+
+**The pool is heap allocated and returns a `*Pool`.** Workers hold a pointer to it, so a `Pool` returned by value would leave every worker pointing at a dead stack slot. ggml does the same. One allocation for the life of the process, in exchange for a mistake that cannot be made.
+
+**`forward` takes a `?*Pool`.** Null is the serial path, so `--threads 1` and "no pool at all" are the same code and there is one call site rather than a branch. The 73 kernel tests still call the unthreaded `matmulT` and are untouched by any of it.
+
 ## layout
 
 ```
@@ -450,10 +555,10 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-Register blocking in `matmul`, which is the 1.6x still between 105 and the 165
-tok/s roof. Then threads, then int8, which is the only one of the three that
-moves the roof instead of approaching it. A BPE tokenizer, so a prompt can be
-typed rather than spelled out in integers. Then a Llama shaped model, then
-serving, then speculative decoding.
+Threading `matmul`, which is 80% of decode and the 3x still between 114 and the
+347 tok/s three-thread roof. Then int8, the only one of the two that moves the
+roof instead of approaching it. A BPE tokenizer, so a prompt can be typed rather
+than spelled out in integers. Then a Llama shaped model, then serving, then
+speculative decoding.
 
 One piece at a time, each checked against Python before moving on.

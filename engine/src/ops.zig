@@ -40,41 +40,73 @@ pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, pos: u64, dst: []f32) T
 // matrix
 // -------------------------------------------------------------------------
 
+// columns [thread_id*N/n, (thread_id+1)*N/n) of the output. no guards, the caller checked
+fn matmulSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) void {
+    const M = a.shape[0];
+    const N = b.shape[1];
+    const K = a.shape[1];
+
+    const j0 = thread_id * N / n;
+    const j1 = (thread_id + 1) * N / n;
+
+    for (0..M) |i| {
+        // ikj accumulates, so zero first, but only this worker's strip of this row
+        @memset(dst[i * N + j0 .. i * N + j1], 0);
+        for (0..K) |k| {
+            // one element of a feeds a whole row of b, so hoist it
+            const temp = a.data[i * K + k];
+            for (j0..j1) |j| {
+                dst[i * N + j] += temp * b.data[k * N + j];
+            }
+        }
+    }
+}
 // C(M,N) = A(M,K) @ B(K,N). j innermost: contiguous reads, 13x, and llvm vectorises it
 pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
     if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
     if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
     if (dst.len != a.shape[0] * b.shape[1]) return TensorError.ShapeMismatch;
-    const M = a.shape[0];
-    const N = b.shape[1];
-    const K = a.shape[1];
 
-    // ikj accumulates into dst, so every slot needs a zero to start from
-    @memset(dst, 0);
+    matmulSlice(a, b, dst, 0, 1);
 
-    for (0..M) |i| {
-        for (0..K) |k| {
-            // one element of a feeds a whole row of b, so hoist it
-            const temp = a.data[i * K + k];
-            for (0..N) |j| {
-                dst[i * N + j] += temp * b.data[k * N + j];
-            }
-        }
-    }
-
-    return tensors.Tensor.init(dst, &.{ M, N });
+    return tensors.Tensor.init(dst, &.{ a.shape[0], b.shape[1] });
 }
 
-fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, id: usize, n: usize) void {
+// Job.func's signature exactly: cast back, then run this worker's columns
+fn matmulJob(ctx: *anyopaque, id: usize, n: usize) void {
+    const c: *context = @ptrCast(@alignCast(ctx));
+    matmulSlice(c.a, c.b, c.dst, id, n);
+}
+
+// matmul with the N columns split across the pool. a null pool is the serial path
+pub fn matmulPool(a: Tensor, b: Tensor, dst: []f32, pool: ?*Pool) TensorError!Tensor {
+    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[1]) return TensorError.ShapeMismatch;
+
+    if (pool) |pl| {
+        // a stack local, safe only because run blocks until every worker reports
+        var c = context{ .a = a, .b = b, .dst = dst };
+        pl.run(.{ .func = matmulJob, .ctx = &c });
+    } else {
+        matmulSlice(a, b, dst, 0, 1);
+    }
+
+    return tensors.Tensor.init(dst, &.{ a.shape[0], b.shape[1] });
+}
+
+// columns [thread_id*N/n, (thread_id+1)*N/n) of the output. no guards, the caller checked
+fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) void {
     const M = a.shape[0];
     const N = b.shape[0];
     const K = a.shape[1];
 
     for (0..M) |i| {
         const a_off = i * K;
-        const j0 = id * N / n;
-        const j1 = (id + 1) * N / n;
+        const j0 = thread_id * N / n;
+        const j1 = (thread_id + 1) * N / n;
         for (j0..j1) |j| {
             const b_off = j * K;
             var acc: [4]V = @splat(@splat(0));
@@ -97,7 +129,7 @@ fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, id: usize, n: usize) void {
     }
 }
 
-// the three things matmulTSlice needs, smuggled through one *anyopaque
+// the three things either slice needs, smuggled through one *anyopaque
 const context = struct {
     a: Tensor,
     b: Tensor,
@@ -1120,6 +1152,34 @@ test "matmul: N past the unroll width, with a tail" {
 
     const want = [_]f32{ 5, -35, 2, 6, -1, 3, 7, 0, 4, 8, 1, 5, -35, 2, 6, -1, 3, 7, 0, 11, -39, -1, 15, -13, 3, 19, -9, 7, 12, -5, 11, -39, -1, 15, -13, 3, 19, -9 };
     try std.testing.expectEqualSlices(f32, &want, &got);
+}
+
+test "matmul: the pooled path is bit identical to the serial one" {
+    const M = 2;
+    const K = 3;
+    const N = 101; // prime, so every thread count leaves a remainder
+    var abuf: [M * K]f32 = undefined;
+    var bbuf: [K * N]f32 = undefined;
+    for (&abuf, 0..) |*x, i| x.* = @floatFromInt((i * 5) % 9);
+    for (&bbuf, 0..) |*x, i| x.* = @floatFromInt((i * 13) % 19);
+    const a = try Tensor.init(&abuf, &.{ M, K });
+    const b = try Tensor.init(&bbuf, &.{ K, N });
+
+    var want: [M * N]f32 = @splat(0);
+    _ = try matmul(a, b, &want);
+
+    var serial: [M * N]f32 = @splat(-1);
+    _ = try matmulPool(a, b, &serial, null);
+    try std.testing.expectEqualSlices(f32, &want, &serial);
+
+    for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |n| {
+        const pool = try Pool.init(std.testing.allocator, n);
+        defer pool.deinit();
+        // -1, not 0: a strip nobody zeroed shows up instead of passing for a sum
+        var got: [M * N]f32 = @splat(-1);
+        _ = try matmulPool(a, b, &got, pool);
+        try std.testing.expectEqualSlices(f32, &want, &got);
+    }
 }
 
 test "matmulT: the pooled path is bit identical to the serial one" {

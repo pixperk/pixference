@@ -134,7 +134,7 @@ pub const Model = struct {
             const c_attn_w = self.blocks[l].attn_w;
             const c_attn_b = self.blocks[l].attn_b;
 
-            _ = try ops.matmul(x_ln, c_attn_w, qkv_buf);
+            _ = try ops.matmulPool(x_ln, c_attn_w, qkv_buf, pool);
             lap.mark(.qkv);
             _ = try ops.addBias(c_attn_b, qkv_buf);
             lap.mark(.qkv_bias);
@@ -171,7 +171,7 @@ pub const Model = struct {
             // stage 9: attn.c_proj. where one head reaches another head's columns
             const c_proj_w = self.blocks[l].attn_proj_w;
             const c_proj_b = self.blocks[l].attn_proj_b;
-            const atten_proj = try ops.matmul(attent_out, c_proj_w, atten_proj_buf);
+            const atten_proj = try ops.matmulPool(attent_out, c_proj_w, atten_proj_buf, pool);
             lap.mark(.attn_proj);
             _ = try ops.addBias(c_proj_b, atten_proj_buf);
             lap.mark(.attn_proj_bias);
@@ -189,7 +189,7 @@ pub const Model = struct {
             // stage 12: c_fc widens d to 4d
             const c_fc_w = self.blocks[l].fc_w;
             const c_fc_b = self.blocks[l].fc_b;
-            const x_fc = try ops.matmul(x_ln2, c_fc_w, fc_buf);
+            const x_fc = try ops.matmulPool(x_ln2, c_fc_w, fc_buf, pool);
             lap.mark(.fc);
             _ = try ops.addBias(c_fc_b, fc_buf);
             lap.mark(.fc_bias);
@@ -201,7 +201,7 @@ pub const Model = struct {
             // stage 14: c_proj narrows 4d back to d
             const mlp_proj_w = self.blocks[l].mlp_proj_w;
             const mlp_proj_b = self.blocks[l].mlp_proj_b;
-            const x_mlp = try ops.matmul(x_gelu, mlp_proj_w, mlp_proj_buf);
+            const x_mlp = try ops.matmulPool(x_gelu, mlp_proj_w, mlp_proj_buf, pool);
             lap.mark(.mlp_proj);
             _ = try ops.addBias(mlp_proj_b, mlp_proj_buf);
             lap.mark(.mlp_proj_bias);

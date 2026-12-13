@@ -807,6 +807,10 @@ a stop signal, so we could have used that as select. but we do not use it
 because a channel sleeps and the kernel has to wake the thread which is parked
 on the channel, and that round trip costs more time than spinning costs.
 
+it is not that if we use more threads then we will have more parallelism. if we
+grow the number of threads, they all share only one memory controller, and this
+will plateau the performance or bring it back down.
+
 ```
 why the threads are spawned once, 200 rounds of spawn plus join, empty body
 
@@ -826,4 +830,61 @@ waking three workers and waiting for all three, 20000 rounds
                      us per round   ms per token   of 9.7 ms   of 1.3 ms
   std.Io.Queue             11.943          0.585        6.0%         45%
   gen/done spin             0.260          0.013       0.13%        1.0%
+```
+
+```
+matmulT split by output column. 154.4 MB a call, once a token
+
+                  us/call     GB/s   share of decode
+  1 thread           2172     71.1            24.52%
+  3 threads          1048    147.3            13.37%
+  the 3 thread roof            172
+```
+
+```
+128 greedy tokens, best of three, 32/32 identical at every count
+
+   threads   ms/token    tok/s
+         1       9.51    105.2
+         2       8.90    112.3
+         3       8.75    114.3   peak
+         4       8.79    113.7
+         6       9.10    109.9
+         8       9.46    105.7   back to serial
+```
+
+```
+1 GB summed, 16 vector chains a thread. the share is what plateaus
+
+   threads   total GB/s   per thread
+         1         77.2         77.2
+         3        171.9         57.3
+         8        214.1         26.8
+        15        227.1         15.1
+```
+
+```
+the spin tax: what adding workers does to the kernels that are not threaded
+
+   threads   logits us    fc us   mlp_proj us   qkv us
+         1     2372.88   195.98        184.25   123.44
+         3     1131.29   198.60        186.75   122.81
+         8      795.75   223.55        216.28   132.38
+        12      755.29   234.34        226.97   137.59
+
+  3 to 12 threads: logits saves 0.38 ms, everything else loses 1.09 ms
+```
+
+```
+48x became 52x
+
+                            ms/token    tok/s
+  no cache, scalar             460.5      2.2
+  kv cache                      21.3     46.9
+  16 scalar accumulators        13.0     76.8
+  @Vector(4) x 4                 9.51    105.2
+  matmulT on 3 threads           8.75    114.3
+
+  the roof, one core             6.0      165      at 71%
+  the roof, three threads        2.88     347      at 33%
 ```
