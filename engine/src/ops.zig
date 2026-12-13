@@ -9,6 +9,7 @@ const tensors = @import("tensors.zig");
 const Tensor = tensors.Tensor;
 const TensorError = tensors.TensorError;
 const V = @Vector(4, f32);
+const Pool = @import("pool.zig").Pool;
 
 // -------------------------------------------------------------------------
 // embedding
@@ -94,6 +95,37 @@ fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, id: usize, n: usize) void {
             dst[i * N + j] = sum;
         }
     }
+}
+
+// the three things matmulTSlice needs, smuggled through one *anyopaque
+const context = struct {
+    a: Tensor,
+    b: Tensor,
+    dst: []f32,
+};
+
+// Job.func's signature exactly: cast back, then run this worker's columns
+fn matmulTJob(ctx: *anyopaque, id: usize, n: usize) void {
+    const c: *context = @ptrCast(@alignCast(ctx));
+    matmulTSlice(c.a, c.b, c.dst, id, n);
+}
+
+// matmulT with the N columns split across the pool. a null pool is the serial path
+pub fn matmulTPool(a: Tensor, b: Tensor, dst: []f32, pool: ?*Pool) TensorError!Tensor {
+    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
+
+    if (pool) |pl| {
+        // a stack local, safe only because run blocks until every worker reports
+        var c = context{ .a = a, .b = b, .dst = dst };
+        pl.run(.{ .func = matmulTJob, .ctx = &c });
+    } else {
+        matmulTSlice(a, b, dst, 0, 1);
+    }
+
+    return Tensor.init(dst, &.{ a.shape[0], b.shape[0] });
 }
 
 // a (M,K) @ b (N,K)^T -> dst (M,N). b stays as stored, so no 154 mb transpose
@@ -1088,6 +1120,34 @@ test "matmul: N past the unroll width, with a tail" {
 
     const want = [_]f32{ 5, -35, 2, 6, -1, 3, 7, 0, 4, 8, 1, 5, -35, 2, 6, -1, 3, 7, 0, 11, -39, -1, 15, -13, 3, 19, -9, 7, 12, -5, 11, -39, -1, 15, -13, 3, 19, -9 };
     try std.testing.expectEqualSlices(f32, &want, &got);
+}
+
+test "matmulT: the pooled path is bit identical to the serial one" {
+    const M = 2;
+    const K = 19;
+    const N = 101; // prime, so every thread count leaves a remainder
+    var abuf: [M * K]f32 = undefined;
+    var bbuf: [N * K]f32 = undefined;
+    for (&abuf, 0..) |*x, i| x.* = @floatFromInt((i * 7) % 13);
+    for (&bbuf, 0..) |*x, i| x.* = @floatFromInt((i * 11) % 17);
+    const a = try Tensor.init(&abuf, &.{ M, K });
+    const b = try Tensor.init(&bbuf, &.{ N, K });
+
+    var want: [M * N]f32 = @splat(0);
+    _ = try matmulT(a, b, &want);
+
+    var serial: [M * N]f32 = @splat(0);
+    _ = try matmulTPool(a, b, &serial, null);
+    try std.testing.expectEqualSlices(f32, &want, &serial);
+
+    for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |n| {
+        const pool = try Pool.init(std.testing.allocator, n);
+        defer pool.deinit();
+        var got: [M * N]f32 = @splat(0);
+        _ = try matmulTPool(a, b, &got, pool);
+        // the split changes which thread computes a column, never how, so exact
+        try std.testing.expectEqualSlices(f32, &want, &got);
+    }
 }
 
 test "matmulT: rejects bad operands" {

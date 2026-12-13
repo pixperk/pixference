@@ -9,6 +9,7 @@ const safetensors = @import("safetensors.zig");
 const config = @import("config.zig");
 const ops = @import("ops.zig");
 const prof = @import("prof.zig");
+const Pool = @import("pool.zig").Pool;
 
 pub const Block = struct {
     ln_1_w: Tensor,
@@ -98,7 +99,7 @@ pub const Model = struct {
 
     // n_q new tokens starting at position pos, the last row of logits out.
     // pos == 0 is prefill, pos > 0 reads the cache for everything before it
-    pub fn forward(self: *const Model, st: *State, ids: []const u64, pos: u64) !Tensor {
+    pub fn forward(self: *const Model, st: *State, ids: []const u64, pos: u64, pool: ?*Pool) !Tensor {
         const n_q = ids.len; // how many are new
         const n_kv = pos + n_q; // how many exist after this call
         // the pools never resize, these windows do
@@ -220,7 +221,7 @@ pub const Model = struct {
 
         const logits_buf = st.logits_pool[0..self.wte.shape[0]];
         // stage 17: wte does double duty, there is no lm_head
-        const logits = try ops.matmulT(last, self.wte, logits_buf);
+        const logits = try ops.matmulTPool(last, self.wte, logits_buf, pool);
         lap.mark(.logits);
         // row 0 because there is only one row, now and forever
         return logits.row(0);
