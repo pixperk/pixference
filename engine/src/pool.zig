@@ -5,11 +5,22 @@
 
 const std = @import("std");
 
+const Job = struct {
+    func: *const fn (ctx: *anyopaque, id: usize, n: usize) void,
+    ctx: *anyopaque,
+};
+
 pub const Pool = struct {
     gpa: std.mem.Allocator,
     threads: []std.Thread,
     n: usize, // threads including main, so threads.len is n - 1
-    stop: std.atomic.Value(bool),
+    // bumped once per job; a worker compares it against its own last
+    gen: std.atomic.Value(u64) = .init(0),
+    // published behind gen's release store, so it needs no atomic of its own
+    job: ?Job = null,
+    // monotonic, never reset: no window where it holds the wrong round's count
+    done: std.atomic.Value(u64) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
 
     pub fn init(gpa: std.mem.Allocator, n: usize) !*Pool {
         if (n == 0) return error.invalidSize;
@@ -18,7 +29,7 @@ pub const Pool = struct {
         const threads = try gpa.alloc(std.Thread, n - 1);
         errdefer gpa.free(threads);
         // filled in before any spawn: a worker reads stop as its first act
-        pool.* = .{ .gpa = gpa, .threads = threads, .n = n, .stop = std.atomic.Value(bool).init(false) };
+        pool.* = .{ .gpa = gpa, .threads = threads, .n = n };
 
         var spawned: usize = 0;
         // the ones already up are live and spinning, so stop them before unwinding
@@ -34,11 +45,19 @@ pub const Pool = struct {
         return pool;
     }
 
-    // spins until deinit raises stop. no work to hand out yet
+    // one slice of every job, until deinit raises stop
     fn worker(self: *Pool, id: usize) void {
-        _ = id;
-        while (!self.stop.load(.acquire)) {
-            std.atomic.spinLoopHint();
+        var my_gen: u64 = 0;
+        while (true) {
+            // nothing has happened yet: not stopped, and gen unchanged
+            while (!self.stop.load(.acquire) and self.gen.load(.acquire) == my_gen) {
+                std.atomic.spinLoopHint();
+            }
+            if (self.stop.load(.acquire)) return;
+            // claiming a job is purely local, which is why it cannot race
+            my_gen = self.gen.load(.acquire);
+            const job = self.job.?;
+            job.func(job.ctx, id, self.n);
         }
 
         return;

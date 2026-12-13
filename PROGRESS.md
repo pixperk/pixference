@@ -786,3 +786,44 @@ the four matmul calls, which llvm vectorized on its own back on 12-09
   pixference     9.5 ms/token    105.6 tok/s
   left on it          1.6x
 ```
+
+### 4. how a worker works in the thread pool
+
+more optimization can be achieved by running the matrix multiplication on
+different threads.
+
+gen is the latest job which was handed out.
+
+main hands out the worker a job. if the worker has completed the last job and
+the stop signal has not come, it keeps spinning. if either of those has
+happened, that is, either the stop has come or a new job has come, it exits
+out of the loop which keeps it spinning, and then exits if the stop signal has
+come, and if the stop has still not come, it just claims the new job.
+
+we could have used a channel as well, the select type stuff which Go uses:
+select either on the signal of stop, or on the signal of whether gen has
+changed. in zig we do not have selects, but we have a queue which has close as
+a stop signal, so we could have used that as select. but we do not use it
+because a channel sleeps and the kernel has to wake the thread which is parked
+on the channel, and that round trip costs more time than spinning costs.
+
+```
+why the threads are spawned once, 200 rounds of spawn plus join, empty body
+
+   threads        us per round
+         1                41.1
+         2                36.0
+         4                62.2
+         5                75.0
+         8               120.7
+
+  49 matmul calls per token x 75 us = 3.7 ms of a 9.7 ms token
+```
+
+```
+waking three workers and waiting for all three, 20000 rounds
+
+                     us per round   ms per token   of 9.7 ms   of 1.3 ms
+  std.Io.Queue             11.943          0.585        6.0%         45%
+  gen/done spin             0.260          0.013       0.13%        1.0%
+```
