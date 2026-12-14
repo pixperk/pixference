@@ -888,3 +888,95 @@ the spin tax: what adding workers does to the kernels that are not threaded
   the roof, one core             6.0      165      at 71%
   the roof, three threads        2.88     347      at 33%
 ```
+
+## 2026-12-14
+
+### 1. splitting k instead of j
+
+$$dst_j = \sum_{k=0}^{K-1} a_k B_{kj}$$
+
+i tried the j-split first, but obviously it failed, because to compute one
+single column it needs to visit every row. all rows have to be visited in every
+worker, and no amount of splitting would have saved that. but in the k-split we
+are dividing the contiguous address locations between the workers, and that is
+why it is more efficient, much more efficient.
+
+we will keep the j-split for prefill, not because it is better than the faster
+k-split, but because the faster k-split requires too much memory for prefill, as
+it does not just have one row.
+
+```
+one thread, no pool, mlp_proj K=3072 N=768. the slice a single worker owns
+
+  what                   us    useful MB     GB/s
+  j slice 1 of 1     136.64         9.44     69.1
+  k slice 1 of 1     134.19         9.44     70.3
+  j slice 1 of 2     285.88         4.72     16.5
+  k slice 1 of 2      65.19         4.72     72.4
+  j slice 1 of 4     284.97         2.36      8.3
+  k slice 1 of 4      31.86         2.36     74.1
+  j slice 1 of 12    145.59         0.79      5.4
+  k slice 1 of 12     10.74         0.79     73.2
+
+  one thread doing a twelfth of the columns takes as long as doing all of them
+```
+
+```
+the same effect with no matmul in it, pure reads over one 9.44 MB buffer
+
+  what                                      us    useful MB     GB/s
+  first 3072 B of every 3072 B row      109.96         9.44     85.8
+  first 1536 B of every 3072 B row      221.01         4.72     21.4
+  first  768 B of every 3072 B row      130.53         2.36     18.1
+  first  256 B of every 3072 B row      101.61         0.79      7.7
+  contiguous     9.44 MB                110.68         9.44     85.3
+  contiguous     0.79 MB                  8.87         0.79     88.6
+
+  touching a row costs the row: 101.61 us for 0.79 MB strided,
+  8.87 us for the same 0.79 MB laid out next to itself
+```
+
+```
+the k-split landing, --threads sweep, best of 5 at 128 tokens
+
+   threads   ms/token    tok/s
+         1       9.66    103.5
+         2       7.08    141.3
+         3       5.46    183.1
+         4       5.57    179.5
+         6       5.72    174.8
+         8       5.22    191.5
+        10       4.74    210.9
+        12       4.58    218.2
+        15       5.84    171.3
+```
+
+```
+52x became 100x
+
+                            ms/token    tok/s
+  no cache, scalar             460.5      2.2
+  kv cache                      21.3     46.9
+  16 scalar accumulators        13.0     76.8
+  @Vector(4) x 4                 9.51   105.2
+  matmulT on 3 threads           8.75   114.3
+  matmul on 12 threads, j        7.78   128.5
+  matmul on 12 threads, k        4.58   218.2
+
+  the roof, twelve threads       2.25     444      at 49%
+```
+
+```
+where decode goes now, 12 threads. the four matmuls were 80%, now 59.6%
+
+  stage          us/call     GB/s    share
+  mlp_proj         67.14      141   21.02%
+  logits          682.89      226   17.82%
+  fc               56.81      166   17.79%
+  qkv              45.38      156   14.21%
+  gelu             28.60      0.9    8.96%
+  attn_proj        20.93      113    6.55%
+
+  logits is finished: 226 GB/s against a 227 GB/s roof
+  gelu is not a memory problem, it is 3072 scalar tanh calls
+```
