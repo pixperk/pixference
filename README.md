@@ -6,7 +6,7 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates at 218 tokens a second on twelve threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
+GPT-2 runs end to end and generates at 226 tokens a second on twelve threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -14,7 +14,7 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, identical ids to PyTorch. 218 tokens/second
+generation           greedy, identical ids to PyTorch. 226 tokens/second
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
@@ -38,9 +38,9 @@ export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/
 cd engine
 # -Doptimize matters: Debug is 31x slower, 3.3 tok/s against 103 on one thread
 zig build -Doptimize=ReleaseFast
-# --threads defaults to 1. the 218 tok/s on this page is --threads 12
+# --threads defaults to 1. the 226 tok/s on this page is --threads 12
 ./zig-out/bin/engine $PIX_WEIGHTS --threads 12 1169 3797 3332
-zig build test     # 124 tests
+zig build test     # 125 tests
 zig build bench    # always ReleaseFast
 ```
 
@@ -151,305 +151,84 @@ to PyTorch at every stage.
 | + `matmulT` across 3 threads | `8.75` | `114.3` | `30.3%` |
 | + `matmul` across 12 threads, j-split | `7.78` | `128.5` | `27.1%` |
 | + `matmul` across 12 threads, k-split | `4.58` | `218.2` | `46.1%` |
+| + `gelu` through a hand written `exp` | `4.42` | `226.0` | `47.7%` |
 | **one core, 81 GB/s** | `6.11` | `164` | roof for the first four |
 | **three threads, 187 GB/s** | `2.65` | `378` | roof for row five |
-| **twelve threads, 234 GB/s** | `2.11` | `473` | roof for the last two |
+| **twelve threads, 234 GB/s** | `2.11` | `473` | roof for the last three |
 
 The three bold rows are not measurements of pixference. They are how fast this
 machine reads 495 MB out of RAM, which is what one decode step has to do whatever
 the code looks like. Everything above is measured against whichever of them it
 was running on.
 
-Threading raised the ceiling before it raised the floor. The first thread split,
-`matmulT` only, moved 105 to 114 tok/s, 8.7%, while moving the roof from 165 to
-378. The headroom it opened is what the k-split then collected: 114 to 218 with
-no new instruction set and no fewer bytes.
-
 ### the roof
 
-A decode step reads about 495 MB of weights to produce one token, so 22.6 ms is
-only good or bad against how long reading 495 MB takes. `--bandwidth` sums every
-f32 in the mapping and times it, which is the same bytes in the same order with
-no matmul in the way:
+A decode step reads about 495 MB of weights to produce one token, so every
+number above is only good or bad against how long reading 495 MB takes.
+`--bandwidth` sums every f32 in the mapping and times it: the same bytes in the
+same order with no matmul in the way. Warm, one core, sixteen independent
+accumulator chains: `81` GB/s. With one accumulator instead of sixteen the same
+loop reads `8.6` GB/s, because every add waits for the one before it; **that loop
+measures floating point add latency, not memory.** Across the pool the ceiling
+rises to `187` GB/s on three threads and `234` on twelve, which is 3.0x for 15x
+the threads. Threads buy a share of one memory controller, not cores.
 
-| pass | ms | GB/s |
-| --- | --- | --- |
-| cold, 16 accumulators | `78.69` | `7.0` |
-| warm, 16 accumulators | `6.75` | `81.2` |
-| warm, 1 accumulator | `63.91` | `8.6` |
+### the optimisations
 
-Cold pays page faults and the SSD; decode only ever pays warm. The two warm
-passes differ in one thing: `warm x1` accumulates into one `f32`, `warm x16` into
-sixteen. One accumulator means every add waits for the one before it, so the loop
-runs at the speed of a single dependency chain. 137,022,720 adds at about two
-cycles of `fadd` latency is 274 M cycles, which at 4.2 GHz is 65 ms. Measured:
-63.91. **That loop measures floating point add latency, not memory.**
+Each of these has its full working, with the code at every stage, in
+[PROGRESS.md](PROGRESS.md).
 
-Sweeping the count shows where latency stops being the limit:
+**The KV cache**, `460.5` to `21.3` ms. Without it, step `t` recomputes the whole
+prefix: `O(n^2)` total and `O(n)` per token. The surprise was where the win
+landed. Attention was never the expensive part at these lengths; the MLP was,
+because it ran `t` times per step instead of once.
 
-| accumulators | GB/s | |
-| --- | --- | --- |
-| 1 | `8.4` | |
-| 2 | `15.8` | each doubling doubles the throughput |
-| 4 | `30.8` | |
-| 8 | `56.9` | |
-| 10 | `64.8` | |
-| 16 | `79.8` | plateau |
-| 32 | `80.0` | |
+**Sixteen accumulators**, `21.3` to `13.0` ms. One `f32` accumulator serialises
+the whole dot product on `fadd` latency. Sixteen independent chains let the
+pipeline fill. It got 2.5x and stopped at a third of the roof.
 
-Perfect doubling to ten, then flat. **80 GB/s, so the floor for one decode step
-is 6.0 ms, or 165 tokens a second.** Twelve and twenty-four accumulators measure
-`17.8` and `30.8` GB/s, reproducibly slower than eight, and this is not
-explained here.
+**`@Vector(4, f32)` accumulators**, `13.0` to `9.51` ms. Declaring those sixteen
+as four vectors rather than `[16]f32` changed nothing else: same loads, same
+arithmetic, same number of chains. But a scalar `f32` sits in lane 0 of its own
+register, so LLVM had been packing four of them together and scattering them back
+every iteration, fifteen instructions of pure lane shuffling. **LLVM had already
+vectorized both versions.** The 1.9x came from taking work away from it.
 
-### where the time goes
+**A spinning thread pool**, `9.51` to `8.75` ms. `spawn` plus `join` costs `75` us
+for five threads and a decode token makes 49 matmul calls, so the pool spawns
+once and the workers spin on a generation counter. Zig's `std.Io.Queue` would be
+shorter code and needs no memory ordering at all, and it costs `11.9` us a round
+against `0.26`, because waking a parked thread is a kernel round trip.
 
-`--prof` accumulates nanoseconds per kernel, enabled after prefill so the table
-is decode only. 63 steps, with the cache in and nothing else done yet:
+**Splitting `k`, not `j`**, `7.78` to `4.58` ms. Splitting the output columns
+across threads barely moved. One thread computing a twelfth of the columns takes
+`145.59` us; the same thread computing **all** of them takes `136.64`. To compute
+a single column you need every row, so no partition of `j` reduces the rows a
+worker touches, and reading 256 bytes out of every 3072 byte row costs within 8%
+of reading the whole matrix. Splitting `k` gives each worker one unbroken 786 KB
+run instead, at the price of `n` private copies of the output row.
 
-| stage | ms | share | calls | us/call |
-| --- | --- | --- | --- | --- |
-| `logits` | `924.27` | `68.98%` | 63 | `14670.94` |
-| `fc` | `135.05` | `10.08%` | 756 | `178.64` |
-| `mlp_proj` | `127.26` | `9.50%` | 756 | `168.33` |
-| `qkv` | `83.34` | `6.22%` | 756 | `110.23` |
-| `attn_proj` | `33.27` | `2.48%` | 756 | `44.01` |
-| `gelu` | `18.13` | `1.35%` | 756 | `23.98` |
-| everything else | `18.65` | `1.39%` | | |
-| total | `1339.97` | | | `21.27` ms/token |
-
-One `matmulT` call was **69% of decode**. The other fourteen kernels together are
-under 2%: `gelu`, `softmax`, the residual adds and all 25 layernorms cost
-essentially nothing, because they touch activations that are already in L1. Only
-the five calls that read weights matter. Dividing each by the bytes it reads:
-
-| call | kernel | us/call | MB | GB/s | % of roof |
-| --- | --- | --- | --- | --- | --- |
-| `logits` | `matmulT` | `14670.9` | `154.4` | `10.5` | `13%` |
-| `qkv` | `matmul` | `110.2` | `7.08` | `64.2` | `80%` |
-| `fc` | `matmul` | `178.6` | `9.44` | `52.8` | `66%` |
-| `mlp_proj` | `matmul` | `168.3` | `9.44` | `56.1` | `70%` |
-| `attn_proj` | `matmul` | `44.0` | `2.36` | `53.6` | `67%` |
-
-`matmul` was already at two thirds of the roof. `matmulT` was at 13%, sitting on
-top of the `8.6` GB/s that one accumulator measures. Same disease, two orders of
-scale apart: its inner loop accumulates 768 products into a single `f32`.
-
-One line in that table was a trap. `gelu` is 1.35% of decode there and **8.96%**
-of it now, at `28.60` us against `23.98`. It never got slower. Everything around
-it got 30x faster, and a kernel that costs nothing beside a 14.6 ms call is the
-fifth largest line beside a 0.68 ms one. "Essentially nothing" was a statement
-about the other kernels, not about `gelu`.
-
-### matmulT, three versions
-
-`(1, 768) @ (50257, 768)^T`, 154.4 MB read, once per token:
-
-| version | us/call | GB/s | % of roof | share of decode |
-| --- | --- | --- | --- | --- |
-| one accumulator | `14671` | `10.5` | `13%` | `68.98%` |
-| 16 scalar accumulators | `5843` | `26.4` | `33%` | `46.55%` |
-| 4 x `@Vector(4, f32)` | `2132` | `73.0` | `91%` | `24.68%` |
-
-Sixteen scalar accumulators gave 2.5x and stopped at a third of the roof. The
-reason is in the assembly. `acc` was `[16]f32`, sixteen separate scalars, and on
-arm64 a scalar `f32` occupies lane 0 of its own vector register with the other
-three unused. To use `fadd.4s` at all, LLVM has to gather four of them into one
-register, work, and scatter them back, every iteration. Fifteen instructions per
-iteration existed only to move values between lanes:
-
-| instruction | `[16]f32` | 4 x `@Vector(4, f32)` |
-| --- | --- | --- |
-| `mov.s` | 9 | 0 |
-| `ld1.s` | 4 | 0 |
-| `ext.16b` | 2 | 0 |
-
-Declaring the accumulators as vectors changes nothing else: same loads, same
-arithmetic, same number of independent chains (4 vectors x 4 lanes is the same
-sixteen), same answer to five digits. It only means the running totals never
-leave vector form, so the unpack happens once at `@reduce(.Add, v)` after the
-loop instead of 96 times per dot product. On the same shape outside the engine,
-`40.9` to `76.7` GB/s.
-
-**LLVM had already vectorized both kernels.** The 1.9x came from taking work away
-from it, not from adding SIMD.
-
-The weights are `align(1)`: the data begins at byte 14291 of the file and 14291
-is not a multiple of 4. A `@Vector(4, f32)` load normally demands 16-byte
-alignment, so each load goes through `@as(*align(1) const V, @ptrCast(ptr)).*`,
-which asks for an unaligned load. arm64 does those in hardware at no cost.
-
-### threads
-
-A fixed pool, `n - 1` workers spawned once at startup, plus main as worker 0.
-`run` broadcasts one identical job to all of them; the only thing that differs is
-an integer `id`, and each worker derives its own range from `(id, n)`. No queue,
-no stealing, no coordination: a worker never asks what to do, it asks who it is.
-
-| threads | ms/token | tok/s | |
-| --- | --- | --- | --- |
-| 1 | `9.66` | `103.5` | no pool at all |
-| 2 | `7.08` | `141.3` | |
-| 3 | `5.46` | `183.1` | |
-| 4 | `5.57` | `179.5` | |
-| 6 | `5.72` | `174.8` | the P/E dip |
-| 8 | `5.22` | `191.5` | |
-| 10 | `4.74` | `210.9` | |
-| 12 | `4.58` | `218.2` | peak |
-| 15 | `5.84` | `171.3` | |
-
-Raw bandwidth over the same pool, summing 1 GiB with 16 vector chains per thread,
-which is the ceiling every row above is measured against:
-
-| threads | GB/s | per thread |
-| --- | --- | --- |
-| 1 | `81.0` | `81.0` |
-| 3 | `187.1` | `62.4` |
-| 8 | `224.9` | `28.1` |
-| 12 | `234.1` | `19.5` |
-| 15 | `239.5` | `16.0` |
-
-**Threads buy a share of one memory controller, not cores.** Fifteen threads get
-3.0x the bandwidth of one, not 15x. The dip at four to six is the 5 performance
-plus 10 efficiency split: an equal division of columns plus a barrier means main
-waits on whichever slice landed on an efficiency core.
-
-### splitting k, not j
-
-The first split, `matmulT` by output column, worked. The same split applied to
-`matmul` barely moved: 128.5 tok/s against 105 serial, with twelve threads. The
-reason is visible with no threads involved at all. One thread, no pool, computing
-only the slice one worker would own, on `mlp_proj`'s shape, `K = 3072`, `N = 768`:
-
-| slice | us | useful MB | GB/s |
-| --- | --- | --- | --- |
-| j, 1 of 1 | `136.64` | `9.44` | `69.1` |
-| j, 1 of 2 | `285.88` | `4.72` | `16.5` |
-| j, 1 of 4 | `284.97` | `2.36` | `8.3` |
-| j, 1 of 12 | `145.59` | `0.79` | `5.4` |
-| k, 1 of 1 | `134.19` | `9.44` | `70.3` |
-| k, 1 of 2 | `65.19` | `4.72` | `72.4` |
-| k, 1 of 4 | `31.86` | `2.36` | `74.1` |
-| k, 1 of 12 | `10.74` | `0.79` | `73.2` |
-
-One thread doing a twelfth of the columns takes `145.59` us. The same thread
-doing **all** of them takes `136.64`. Twelve workers each take about `145` us and
-finish together, which is why `mlp_proj` sat at `178` us however many threads it
-had. The k-split halves and quarters and twelfths cleanly.
-
-Why, with no matmul in it. Reads over one 9.44 MB buffer of 3072-byte rows:
-
-| what | us | useful MB | GB/s |
-| --- | --- | --- | --- |
-| first `3072` B of every row | `109.96` | `9.44` | `85.8` |
-| first `1536` B of every row | `221.01` | `4.72` | `21.4` |
-| first `768` B of every row | `130.53` | `2.36` | `18.1` |
-| first `256` B of every row | `101.61` | `0.79` | `7.7` |
-| contiguous `0.79` MB | `8.87` | `0.79` | `88.6` |
-
-**Touching a row costs the row.** Reading 256 bytes out of every 3072 takes
-`101.61` us, within 8% of reading the entire 9.44 MB, and 11.5x what the same
-0.79 MB costs laid out next to itself.
-
-So the two splits are not two tilings of one problem. A single output column is a
-sum over every row:
-
-```
-dst[j] = sum over k of a[k] * B[k][j]
-```
-
-Partitioning `j` partitions the index on the left, and leaves every worker
-reading a thin stripe out of all 3072 rows. Partitioning `k` partitions **the sum
-itself**, which gives worker `t` rows `tK/n` to `(t+1)K/n`, one unbroken 786 KB
-run with no row shared and no row read in part. The cost is `n` private copies of
-the output row and a reduction of `(n-1) x N` adds at the end, 0.1% of the
-kernel's work.
-
-| stage | us/call | GB/s | share of decode |
-| --- | --- | --- | --- |
-| `mlp_proj` | `67.14` | `141` | `21.02%` |
-| `logits` | `682.89` | `226` | `17.82%` |
-| `fc` | `56.81` | `166` | `17.79%` |
-| `qkv` | `45.38` | `156` | `14.21%` |
-| `gelu` | `28.60` | `0.9` | `8.96%` |
-| `attn_proj` | `20.93` | `113` | `6.55%` |
-
-The four `matmul` calls went from **80.1%** of decode to **59.6%**. `logits` at
-`226` GB/s against a `234` GB/s roof is finished: nothing is left in it but
-making the bytes smaller.
-
-### why the pool spins
-
-Spawning is too slow to do per call. 200 rounds of `spawn` plus `join` with an
-empty body:
-
-| threads | us per round |
-| --- | --- |
-| 1 | `41.1` |
-| 2 | `36.0` |
-| 4 | `62.2` |
-| 5 | `75.0` |
-| 8 | `120.7` |
-
-A decode token makes 49 matmul calls, so 49 x 75 us is `3.7` ms of a `9.5` ms
-token spent hiring threads. The pool therefore spawns `n - 1` workers once at
-startup and never again. Each worker spins on a generation counter: `gen` counts
-jobs handed out, every worker keeps a private `my_gen`, and work owed is the gap
-between them. One writer, many readers, a private bookmark each, so claiming a
-job writes nothing anyone else can see.
-
-Zig does have channels, `std.Io.Queue`, with `close()` in place of Go's `select`.
-Waking three workers and waiting for all three, 20000 rounds:
-
-| | us per round | ms per token | of a 9.5 ms token | of a 1.3 ms token |
-| --- | --- | --- | --- | --- |
-| `std.Io.Queue` | `11.943` | `0.585` | `6.0%` | `45%` |
-| `gen`/`done` spin | `0.260` | `0.013` | `0.13%` | `1.0%` |
-
-The 12 us is not Zig being slow, it is the price of having been asleep: an empty
-`getOne` parks the thread, and waking a parked thread is a kernel round trip.
-6% of today's token is survivable, but the whole point of threading is to reach
-the quantized token, and there a channel eats nearly half of it.
-
-Spinning is not free either. Adding workers makes the **unthreaded** kernels
-slower, because every worker burns a core on `isb` for the 88% of a token when
-`matmulT` is not running:
-
-| threads | `logits` us | `fc` us | `mlp_proj` us | `qkv` us |
-| --- | --- | --- | --- | --- |
-| 1 | `2372.88` | `195.98` | `184.25` | `123.44` |
-| 3 | `1131.29` | `198.60` | `186.75` | `122.81` |
-| 8 | `795.75` | `223.55` | `216.28` | `132.38` |
-| 12 | `755.29` | `234.34` | `226.97` | `137.59` |
-
-`matmulT` keeps scaling to twelve threads, where `755` us is `204.5` GB/s. But
-`fc` gets 19% slower, `mlp_proj` 23%, `qkv` 11%. Going from three threads to
-twelve saved `0.38` ms on `logits` and lost `1.09` ms everywhere else, so the
-peak sat at three.
-
-That prediction, **more threads only pay once `matmul` is threaded too**, is the
-one thing on this page that was written before the measurement and then held: the
-peak moved from three threads to twelve the same day `matmul` was split, and the
-spin tax is still in the `4.58` ms number, paid and worth it.
-
-### the test hole
-
-Every `matmulT` test had `K` of 2, 3 or 4. The new wide path starts at `K >= 16`,
-so it never executed, and a bug in it (an unroll index missing from both operand
-subscripts) passed all 71 tests while the engine printed *"the next day, the next
-day, the next day"*. The suite was not weak, it was aimed at the wrong `K`. There
-is now a `K = 19` case, one full group through the wide path and three elements
-through the tail, and it fails at index 0 on that bug.
+**A hand written `exp`**, `4.58` to `4.42` ms. `gelu` was `28.60` us a call at
+`0.9` GB/s, three orders off the roof, because it was 3072 scalar transcendental
+calls. Rewriting it as `x*sigmoid(2y)` is exact algebra and bought `1.45x`.
+Rewriting the `exp` itself bought `13.8x`: split the exponent into a whole part,
+which is free because it is the float's own exponent field, and a fraction on
+`[-1/2, 1/2]`, where a five term Taylor series is f32 exact. `1.42` us a call,
+`1.5` ulp. Five hypotheses for the gap died on the way; the cause turned out to
+be that `@exp` in a `zig build` binary resolves to compiler_rt's `expf`, about
+4x slower than the one `zig build-exe` binds.
 
 ### what is left
 
-`gelu` is the next line down and it is not a memory problem. It touches 24.6 KB
-and takes `28.60` us, which is `0.9` GB/s, three orders off the roof. It is 3072
-scalar `std.math.tanh` calls per layer at 9.3 ns each, about 39 cycles. Nothing
-about it is parallel-hard or memory-hard; it is a transcendental in a scalar loop.
+The four `matmul` calls plus `logits` are now **84.8% of decode** and everything
+else together is 15%. `logits` is finished at `226` of `234` GB/s. The other four
+run at 113 to 166 GB/s, so there is about `1.5x` left in them, and the two
+candidates are chunk stealing, to stop the barrier waiting on whichever slice
+landed on an efficiency core, and a loop order that does not stream the weights
+once per output row at prefill.
 
-The four threaded matmuls still run at 113 to 166 GB/s against 234, so there is
-about 1.5x left in them. The largest single piece of that is prefill, which still
+The only non-matmul lines above 2% are `scores` at `6.30%` and `attn_out` at
+`4.53%`, both of which walk the KV cache and so grow with position. The largest single piece of that is prefill, which still
 uses the j-split: the k-split's scratch is `n x M x N` floats, 147 KB when `M` is
 1 and 151 MB at a 1024-token prompt. Prefill keeps the slow split because the
 fast one needs too much memory, not because it prefers it. The fix is to k-split
@@ -458,52 +237,6 @@ a block of rows at a time so the scratch stays bounded.
 After that, int8: the only change that moves the roof rather than approaching
 it. `q8_0` is 34 bytes per 32 weights, so `3.76x` not `4x`, and it takes a decode
 token from 495 MB to 131.6 MB.
-
-### before the cache, and why
-
-Kept for contrast. Without a cache, step `t` re-runs the whole prefix:
-
-| max-new | seconds | tok/s | ms per token |
-| --- | --- | --- | --- |
-| 32 | `4.169` | `7.68` | `130` |
-| 64 | `15.058` | `4.25` | `235` |
-| 128 | `58.938` | `2.17` | `461` |
-
-Double the length, quadruple the total and double the per-token cost: `O(n^2)`
-total, `O(n)` per token. The 128 token run spends 723 GMAC to produce 128 tokens,
-where a cached decode step costs about 124 MMAC at any position. The prediction,
-recorded before the work: **59 seconds becomes 2 or 3, and the `ms per token`
-column stops climbing.** It landed at 2.897, and the column fell rather than
-flattening, because the 1.2 s of mmap and first touch now amortises over more
-tokens.
-
-### matmul alone, before any of this
-
-`zig build bench`, the kernel on its own:
-
-```
-decode, qkv projection        1x 768x2304     0.170 ms   20.77 GFLOP/s
-decode, mlp up                1x 768x3072     0.166 ms   28.36 GFLOP/s
-decode, logits                1x 768x50257    3.150 ms   24.51 GFLOP/s
-prefill 128, qkv projection 128x 768x2304    12.450 ms   36.39 GFLOP/s
-prefill 128, mlp up         128x 768x3072    16.200 ms   37.28 GFLOP/s
-square 512                  512x 512x 512     7.115 ms   37.73 GFLOP/s
-```
-
-Decode is slower per FLOP than prefill, 20.8 against 36.4, because with one token
-there is no reuse: the whole weight matrix is read to produce one row. That is
-the memory-bound regime, visible before a single line of the forward pass
-existed, and it is why every number above is quoted in GB/s rather than GFLOP/s.
-
-### loading
-
-Warm page cache:
-
-| | ms |
-| --- | --- |
-| mmap setup only | `0.045` |
-| mmap + touch every page | `22.653` (33,453 pages of 16 KB) |
-| read into the heap | `58.464` |
 
 ## decisions
 
@@ -571,6 +304,14 @@ same distribution as dividing every survivor by it, in one multiply instead of
 **The k-split scratch lives in the `Pool`, not in `State`.** The buffer is `n` copies of one output row, and `n` is the pool's own number, so putting it anywhere else means threading a second parameter through `forward` and all five call sites. It grows on demand and is freed in `deinit`. The cost is that `matmulPool` can now fail with `OutOfMemory`, so its error set is `(TensorError || std.mem.Allocator.Error)`.
 
 **The k-split changes the answer, and that is accepted.** f32 addition is not associative, so summing in `n` groups and adding the groups is not the same arithmetic as one sweep. Measured, the relative difference against the serial path is `0` at one thread and about `1e-6` above it, against a `1e-4` tolerance, and 32 greedy tokens still match PyTorch exactly at 1, 3 and 12 threads. The consequence to remember is that **the logits now depend on `--threads`**, so the equality tests are at `M > 1` and the k-split path is tested to a tolerance instead.
+
+**`gelu` keeps the tanh form, rewritten, not replaced.** GPT-2's `config.json` says `gelu_new`, the tanh approximation, and the weights were trained against it. The exact `erf` definition agrees to three decimals everywhere, so swapping it in produces plausible logits and subtly wrong text. The sigmoid rewrite is exact algebra, `2.6e-17` in f64; the `erf` form would be a different function.
+
+**`expVec` clamps at ±80 instead of handling overflow.** ggml's `ggml_v_expf` spends half its length on the overflow and subnormal paths, because a general purpose `exp` must return the right `inf` and the right subnormal. `gelu` returns neither: past `z = 80` the answer is `x`, past `z = -80` it is `0`, and f32 cannot tell the difference. Clamping makes the whole fixup block unreachable, so it is not written. The cost is that `gelu(-12)` is now `-2.2e-34` rather than bit-exact `-0.0`, which is what one of the tests had been asserting.
+
+**No lookup table.** ggml's `GGML_GELU_FP16` path indexes a 65536-entry f16 table, 128 KB. On a 64 KB L1 that thrashes the activations it is supposed to be helping, and the answer comes back at f16 precision, about three decimal digits, which will not survive a `1e-4` comparison against PyTorch.
+
+**Two `ln2` constants, with the high half truncated.** One f32 `ln2` is accurate to `1.9e-9`, but it gets multiplied by `n`, and at `n = 115` the error reaches `2.19e-7`, four times coarser than f32 can represent. `0x1.62e4p-1` is `ln2` with its low 8 mantissa bits deliberately zeroed, so `n * hi` lands exactly on a representable float for any `n` up to 256, and `0x1.7f7d1cp-20` carries the remainder.
 
 **`a.shape[0] == 1 and pl.n > 1`, two clauses for two different reasons.** The first keeps prefill off the k-split, which is the 151 MB memory guard. The second keeps `--threads 1` off it, which is purely to avoid allocating a one-slab scratch and copying it into `dst` for no reason; the k-split at `n = 1` is correct, just pointless.
 
@@ -650,9 +391,10 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-`gelu`, the largest line that is not bandwidth bound, at `0.9` GB/s and 8.96% of
-decode. Then int8, the only change on the list that moves the roof instead of
-approaching it. A BPE tokenizer, so a prompt can be typed rather than spelled out
-in integers. Then a Llama shaped model, then serving, then speculative decoding.
+int8, the only change on the list that moves the roof instead of approaching it.
+At 47.7% of a 473 tok/s ceiling, the remaining 2.1x in f32 is worth less than the
+3.76x of making the bytes smaller. A BPE tokenizer, so a prompt can be typed
+rather than spelled out in integers. Then a Llama shaped model, then serving,
+then speculative decoding.
 
 One piece at a time, each checked against Python before moving on.

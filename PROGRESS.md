@@ -980,3 +980,379 @@ where decode goes now, 12 threads. the four matmuls were 80%, now 59.6%
   logits is finished: 226 GB/s against a 227 GB/s roof
   gelu is not a memory problem, it is 3072 scalar tanh calls
 ```
+
+### 2. gelu through exp instead of tanh
+
+$$\text{GELU}_{\text{tanh}}(x) = \frac{x}{2}\left(1 + \tanh\!\left(\sqrt{\tfrac{2}{\pi}}\left(x + 0.044715x^{3}\right)\right)\right) = x\,\sigma\!\left(\sqrt{\tfrac{8}{\pi}}\left(x + 0.044715x^{3}\right)\right)$$
+
+i tried to optimize the arithmetic by factorizing and using the sigmoid form,
+but it did not help much. and the tanh was slow because libm does a full range
+reduction and our bounded activation never needs this.
+
+```
+3072 elements, the transcendental on its own, outside the engine
+
+  what                          us/call    ns/elem   max abs err
+  std.math.tanh                   11.59       3.77    0.00000000
+  1 - 2/(exp(2v)+1)                3.02       0.98    0.00000018
+  2/(1+exp(-2v)) - 1               3.26       1.06    0.00000018
+  same with @exp2                  3.06       1.00    0.00000018
+  same in @Vector(8)               3.31       1.08    0.00000018
+  pade, no exp, clamped            0.38       0.12    0.02352029
+
+  @Vector buys nothing: llvm already vectorises the scalar loop
+  pade is 8x faster again and 200x over the 1e-4 tolerance, so it is out
+```
+
+```
+gelu in the engine, --prof, us/call
+
+   threads   before    after
+         1       --    17.02
+        12    28.60    19.68
+
+  the whole kernel standalone, same 3072 floats:  4.77 us
+```
+
+```
+measured and eliminated as the reason for 4.77 standalone vs 17.02 in the engine
+
+  the libm call blocking vectorisation     no: removing it left 17.02
+  slices that cannot be proven non-aliasing no: within noise
+  align(1) on Tensor.data                   no: within noise
+  input range, +/- 2 to +/- 120             no: no trend
+  cold source or destination buffers        no: within noise, in place is not faster
+  the spin tax from 11 spinning workers     no: 17.02 at one thread
+```
+
+### 3. writing the exponential
+
+$$e^{x} = 2^{x\log_{2}e} = 2^{n}\cdot 2^{f}, \qquad n = \operatorname{round}(x\log_{2}e),\quad f = x\log_{2}e - n$$
+
+calculating e to the power x is difficult in f32 because the terms blow up
+before they shrink. that is why we need to split it, and this function does
+exactly that. it is all because of the taylor series: the proof says it
+converges, but for f32 it is a bit difficult to not blow up. and that is why we
+split it into two parts and do this.
+
+```
+why the series alone cannot be used, at x = -20, summing 60 terms
+
+  largest term seen   4.3100e+07
+  the answer          2.0612e-09
+  ratio               2.091e+16     f32 holds about 7 digits
+```
+
+```
+the three versions of gelu, us/call at 12 threads
+
+  std.math.tanh                 28.60
+  @exp, scalar                  19.68
+  expVec, 4 wide                 1.42
+
+  13.8x = about 4x from simd, which the opaque call had been blocking,
+          times about 3.5x from not calling compiler_rt's expf at all
+```
+
+```
+zig build binaries resolve @exp to compiler_rt, not to the system libm
+
+  Apple's expf                   1.65 ns   every zig build-exe binary
+  compiler_rt.exp.expf          ~6.4  ns   every zig build binary, including ours
+
+  identical gelu machine code in both, 317 instructions, five bl _expf.
+  link_libc on either module does not change it: the static symbol wins.
+```
+
+```
+expVec accuracy, 11700 points over -80..80
+
+  worst relative error    1.82e-7     1.5 ulp
+  f32 epsilon             1.19e-7
+  worst |b| after reduction  0.346568  bound ln2/2 = 0.346574
+```
+
+```
+104x, and the four matmuls are now 84.8% of decode
+
+                            ms/token    tok/s
+  no cache, scalar             460.5      2.2
+  kv cache                      21.3     46.9
+  16 scalar accumulators        13.0     76.8
+  @Vector(4) x 4                 9.51   105.2
+  matmulT on 3 threads           8.75   114.3
+  matmul on 12 threads, j        7.78   128.5
+  matmul on 12 threads, k        4.58   218.2
+  gelu through expVec            4.42   226.0
+
+  the roof, twelve threads       2.11    473      at 47.7%
+```
+
+### 4. every version of the two kernels
+
+for matmulT: the 16 accumulators only got a third of the way, because they were
+scalars and LLVM had to pack them into vectors and unpack them again, and those
+extra instructions were on the hot path.
+
+the first one, 884d626:
+
+```zig
+pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
+    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    // the one guard matmul does differently: k is b's columns, not its rows
+    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
+
+    const M = a.shape[0];
+    const N = b.shape[0];
+    const K = a.shape[1];
+
+    for (0..M) |i| {
+        const a_off = i * K;
+        for (0..N) |j| {
+            const b_off = j * K;
+            var sum: f32 = 0;
+            // both rows walk stride 1, so this is a dot product, no ikj flip
+            for (0..K) |k| sum += a.data[a_off + k] * b.data[b_off + k];
+            dst[i * N + j] = sum;
+        }
+    }
+
+    return Tensor.init(dst, &.{ M, N });
+}
+```
+
+the 16 scalar accumulators were never committed. they lived in a scratchpad long
+enough to be measured and then the @Vector version replaced them, so the only
+record of that step is the numbers below.
+
+the @Vector one, 3d1cce9:
+
+```zig
+pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
+    if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
+    // the one guard matmul does differently: k is b's columns, not its rows
+    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
+
+    const M = a.shape[0];
+    const N = b.shape[0];
+    const K = a.shape[1];
+
+    for (0..M) |i| {
+        const a_off = i * K;
+        for (0..N) |j| {
+            const b_off = j * K;
+            var acc: [4]V = @splat(@splat(0));
+            var k: usize = 0;
+
+            // both rows walk stride 1, so this is a dot product, no ikj flip
+            while (k + 16 <= K) : (k += 16) {
+                inline for (0..4) |g| {
+                    const av = @as(*align(1) const V, @ptrCast(a.data.ptr + a_off + k + g * 4)).*;
+                    const bv = @as(*align(1) const V, @ptrCast(b.data.ptr + b_off + k + g * 4)).*;
+                    acc[g] += av * bv;
+                }
+            }
+            var v: V = @splat(0);
+            for (acc) |x| v += x;
+            var sum = @reduce(.Add, v);
+            while (k < K) : (k += 1) sum += a.data[a_off + k] * b.data[b_off + k];
+            dst[i * N + j] = sum;
+        }
+    }
+
+    return Tensor.init(dst, &.{ M, N });
+}
+```
+
+and today, split by column across the pool. the guards moved up into matmulT and
+matmulTPool, leaving the body as a slice one worker owns:
+
+```zig
+fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) void {
+    const M = a.shape[0];
+    const N = b.shape[0];
+    const K = a.shape[1];
+
+    for (0..M) |i| {
+        const a_off = i * K;
+        // (t+1)N/n is also worker t+1's j0, so the strips tile [0,N) with no gap
+        const j0 = thread_id * N / n;
+        const j1 = (thread_id + 1) * N / n;
+        for (j0..j1) |j| {
+            const b_off = j * K;
+            var acc: [4]V = @splat(@splat(0));
+            var k: usize = 0;
+
+            // both rows walk stride 1, so this is a dot product, no ikj flip
+            while (k + 16 <= K) : (k += 16) {
+                inline for (0..4) |g| {
+                    const av = @as(*align(1) const V, @ptrCast(a.data.ptr + a_off + k + g * 4)).*;
+                    const bv = @as(*align(1) const V, @ptrCast(b.data.ptr + b_off + k + g * 4)).*;
+                    acc[g] += av * bv;
+                }
+            }
+            var v: V = @splat(0);
+            for (acc) |x| v += x;
+            var sum = @reduce(.Add, v);
+            while (k < K) : (k += 1) sum += a.data[a_off + k] * b.data[b_off + k];
+            dst[i * N + j] = sum;
+        }
+    }
+}
+```
+
+```
+matmulT, (1,768) @ (50257,768)^T, 154.4 MB a token
+
+  version                     us/call    GB/s   % of roof   share of decode
+  one accumulator               14671    10.5         13%            68.98%
+  16 scalar accumulators         5843    26.4         33%            46.55%
+  4 x @Vector(4, f32)            2132    73.0         91%            24.68%
+  split by column, 3 threads     1048   147.3         86%            13.37%
+  12 threads                      689   226.1         97%            19.68%
+
+  the % of roof column moves because the roof moves: 80 GB/s on one core,
+  172 on three, 234 on twelve
+```
+
+```
+the lane shuffling that [16]f32 cost, instructions per iteration
+
+  instruction    [16]f32    4 x @Vector(4, f32)
+  mov.s                9                      0
+  ld1.s                4                      0
+  ext.16b              2                      0
+```
+
+for gelu: first the tanh, and then why did we move on to another version?
+because std.math.tanh is zig's own general purpose tanh, it does the full range
+in four branches, and it is an opaque call and it is slow.
+
+the first one, d2632b7:
+
+```zig
+pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
+    if (!x.isContiguous()) return TensorError.NotContiguous;
+    if (dst.len != x.numel()) return TensorError.ShapeMismatch;
+
+    const sqrt_two_by_pi: f32 = @sqrt(2.0 / std.math.pi);
+    for (x.data, 0..) |v, i| {
+        const inner_term = v + 0.044715 * v * v * v;
+        const temp = sqrt_two_by_pi * inner_term;
+        const tanh = std.math.tanh(temp);
+        const res = 0.5 * v * (1 + tanh);
+        dst[i] = res;
+    }
+
+    return Tensor.init(dst, x.shape[0..x.rank]);
+}
+```
+
+the sigmoid rewrite, 2420a76. exact algebra, and the 0.5 and the 1+ both vanish:
+
+```zig
+pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
+    if (!x.isContiguous()) return TensorError.NotContiguous;
+    if (dst.len != x.numel()) return TensorError.ShapeMismatch;
+
+    // gpt-2's tanh form rewritten as x*sigmoid(2y), not the gelu_quick approximation
+    const sqrt_eight_by_pi: f32 = @sqrt(8.0 / std.math.pi);
+    for (x.data, 0..) |v, i| {
+        const inner_term = v * (1 + 0.044715 * v * v);
+        const z = sqrt_eight_by_pi * inner_term;
+        dst[i] = v / (1 + @exp(-z));
+    }
+
+    return Tensor.init(dst, x.shape[0..x.rank]);
+}
+```
+
+and today, d204478, four at a time through an exp with no call in it:
+
+```zig
+pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
+    if (!x.isContiguous()) return TensorError.NotContiguous;
+    if (dst.len != x.numel()) return TensorError.ShapeMismatch;
+
+    // gpt-2's tanh form as x*sigmoid(2y), not gelu_quick. @exp is a call, expVec is not
+    const k: f32 = @sqrt(8.0 / std.math.pi);
+    const c: V = @splat(k);
+    const coef: V = @splat(0.044715);
+    const one: V = @splat(1);
+
+    var i: usize = 0;
+    while (i + 4 <= x.data.len) : (i += 4) {
+        // align(1) because Tensor.data also describes the mmap, which starts at byte 14291
+        const v = @as(*align(1) const V, @ptrCast(x.data.ptr + i)).*;
+        const z = c * (v * (one + coef * v * v));
+        dst[i..][0..4].* = v / (one + expVec(-z));
+    }
+    // the tail wastes three lanes rather than keeping a second copy of the maths
+    while (i < x.data.len) : (i += 1) {
+        const v = x.data[i];
+        const z = k * v * (1 + 0.044715 * v * v);
+        dst[i] = v / (1 + expVec(@splat(-z))[0]);
+    }
+
+    return Tensor.init(dst, x.shape[0..x.rank]);
+}
+```
+
+```zig
+// e^x = 2^(x*log2e) = 2^n * 2^f, n an integer and f in [-1/2, 1/2]
+fn expVec(input: V) V {
+    // the bit trick has no overflow check: past 80 the exponent field carries into the sign
+    const v = std.math.clamp(input, @as(V, @splat(-80)), @as(V, @splat(80)));
+    const log2e = @as(V, @splat(0x1.715476p+0));
+    // 1.5*2^23, where an f32's ulp is exactly 1, so adding rounds to the nearest integer
+    const magic_number = @as(V, @splat(0x1.8p23));
+
+    // one add does the rounding: z carries n in its low mantissa bits
+    const z = @mulAdd(V, v, log2e, magic_number);
+    const n = z - magic_number;
+
+    // ln2 in two pieces: hi's low 8 mantissa bits are zero, so n*hi is exact
+    const ln2_hi = @as(V, @splat(0x1.62e4p-1));
+    const ln2_lo = @as(V, @splat(0x1.7f7d1cp-20));
+
+    // b = v - n*ln2, the leftover the polynomial takes. never bigger than ln2/2
+    const t = @mulAdd(V, -n, ln2_hi, v);
+    const b = @mulAdd(V, -n, ln2_lo, t);
+
+    // e^b - 1 on |b| < ln2/2: taylor's 1, 1/2, 1/6, 1/24, 1/120 with minimax nudges
+    const c1 = @as(V, @splat(0x1.ffffecp-1));
+    const c2 = @as(V, @splat(0x1.fffdb6p-2));
+    const c3 = @as(V, @splat(0x1.555e66p-3));
+    const c4 = @as(V, @splat(0x1.573e2ep-5));
+    const c5 = @as(V, @splat(0x1.0e4020p-7));
+
+    // p1 and p2 do not depend on each other, so the chain is 3 deep, not 5
+    const u = b * b;
+    const p1 = @mulAdd(V, c3, b, c2);
+    const p2 = @mulAdd(V, c5, b, c4);
+    const mid = @mulAdd(V, p2, u, p1);
+    const j = @mulAdd(V, mid, u, c1 * b);
+
+    const e = @as(U, @bitCast(z)) << @as(@Vector(4, u5), @splat(23));
+    const one_bits = @as(U, @bitCast(@as(V, @splat(1.0))));
+    const k = @as(V, @bitCast(one_bits +% e));
+
+    return @mulAdd(V, j, k, k);
+}
+```
+
+```
+gelu, 3072 elements a layer, us/call at 12 threads
+
+  version                                    us/call   ns/elem
+  std.math.tanh, scalar                        28.60      9.31
+  @exp, scalar, the sigmoid identity           19.68      6.41
+  expVec, 4 wide, no call at all                1.42      0.46
+
+  the tanh to exp step was an exact rewrite, 1 + tanh(y) = 2*sigmoid(2y),
+  and bought 1.45x. the exp to expVec step bought 13.8x.
+```
