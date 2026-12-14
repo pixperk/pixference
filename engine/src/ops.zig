@@ -360,10 +360,7 @@ pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
     if (!x.isContiguous()) return TensorError.NotContiguous;
     if (dst.len != x.numel()) return TensorError.ShapeMismatch;
 
-    // gpt-2's tanh form as x*sigmoid(2y), not gelu_quick. the sigmoid is where
-    // expVec goes: libm's exp is one opaque call per element, which stops the
-    // whole loop vectorising, and in a zig build it resolves to compiler_rt's
-    // portable expf, about 4x slower again than the system one.
+    // gpt-2's tanh form as x*sigmoid(2y), not gelu_quick. @exp is a call, expVec is not
     const k: f32 = @sqrt(8.0 / std.math.pi);
     const c: V = @splat(k);
     const coef: V = @splat(0.044715);

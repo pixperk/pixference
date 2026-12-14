@@ -63,32 +63,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // scaffolding from the parser days, not the model. first thing to delete
-    print("file size: {d}\n", .{archive.mmap.memory.len});
-    print("header size is {d}\n", .{archive.header.len});
-    print("the data buffer size : {d}\n", .{archive.mmap.memory.len - archive.data_start});
-    print("tensors: {d}\n", .{archive.tensors.count()});
-    for ([_][]const u8{ "wte.weight", "ln_f.bias", "h.0.attn.c_attn.weight" }) |name| {
-        const info = archive.tensors.get(name) orelse {
-            print("{s}: NOT FOUND\n", .{name});
-            continue;
-        };
-        print("{s:24} {s:4} shape {any} bytes [{d}, {d}) at file offset {d}\n", .{
-            name,
-            @tagName(info.dtype),
-            info.shape,
-            info.begin,
-            info.end,
-            archive.data_start + info.begin,
-        });
-    }
-
-    // proves an under-aligned slice reads correctly off the mmap
-    const bias = try archive.tensorF32("h.0.attn.c_attn.bias");
-    print("\nh.0.attn.c_attn.bias: len {d}, first3 {d} {d} {d}\n", .{
-        bias.len, bias[0], bias[1], bias[2],
-    });
-
     // shapes come from the file's header, so no dimension is written down
     // here. gpt-2 medium would need no change
     var mdl = try engine.model.Model.load(arena, &archive, io, tensor_path);
