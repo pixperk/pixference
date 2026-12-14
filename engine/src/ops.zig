@@ -40,12 +40,13 @@ pub fn embed(wte: Tensor, wpe: Tensor, ids: []const u64, pos: u64, dst: []f32) T
 // matrix
 // -------------------------------------------------------------------------
 
-// columns [thread_id*N/n, (thread_id+1)*N/n) of the output. no guards, the caller checked
-fn matmulSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) void {
+// j-split: columns [thread_id*N/n, (thread_id+1)*N/n) of dst. no guards, the caller checked
+fn matmulJSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) void {
     const M = a.shape[0];
     const N = b.shape[1];
     const K = a.shape[1];
 
+    // (t+1)N/n is also worker t+1's j0, so the strips tile [0,N) with no gap
     const j0 = thread_id * N / n;
     const j1 = (thread_id + 1) * N / n;
 
@@ -61,6 +62,29 @@ fn matmulSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) voi
         }
     }
 }
+// k-split: each worker sums a slice of k into its own slab of partial, main adds them
+fn matmulKSlice(a: Tensor, b: Tensor, partial: []f32, thread_id: usize, n: usize) void {
+    const M = a.shape[0];
+    const N = b.shape[1];
+    const K = a.shape[1];
+
+    // k, not j: a column needs every row, so only the sum itself can be divided
+    const k0 = thread_id * K / n;
+    const k1 = (thread_id + 1) * K / n;
+    const mine = partial[thread_id * M * N ..][0 .. M * N];
+
+    @memset(mine, 0);
+    for (0..M) |i| {
+        for (k0..k1) |k| {
+            // one element of a feeds a whole row of b, so hoist it
+            const temp = a.data[i * K + k];
+            for (0..N) |j| {
+                mine[i * N + j] += temp * b.data[k * N + j];
+            }
+        }
+    }
+}
+
 // C(M,N) = A(M,K) @ B(K,N). j innermost: contiguous reads, 13x, and llvm vectorises it
 pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
@@ -68,33 +92,53 @@ pub fn matmul(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor {
     if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
     if (dst.len != a.shape[0] * b.shape[1]) return TensorError.ShapeMismatch;
 
-    matmulSlice(a, b, dst, 0, 1);
+    matmulJSlice(a, b, dst, 0, 1);
 
     return tensors.Tensor.init(dst, &.{ a.shape[0], b.shape[1] });
 }
 
 // Job.func's signature exactly: cast back, then run this worker's columns
-fn matmulJob(ctx: *anyopaque, id: usize, n: usize) void {
+fn matmulJJob(ctx: *anyopaque, id: usize, n: usize) void {
     const c: *context = @ptrCast(@alignCast(ctx));
-    matmulSlice(c.a, c.b, c.dst, id, n);
+    matmulJSlice(c.a, c.b, c.dst, id, n);
 }
 
-// matmul with the N columns split across the pool. a null pool is the serial path
-pub fn matmulPool(a: Tensor, b: Tensor, dst: []f32, pool: ?*Pool) TensorError!Tensor {
+// Job.func's signature exactly: cast back, then sum this worker's slice of k
+fn matmulKJob(ctx: *anyopaque, id: usize, n: usize) void {
+    const c: *context = @ptrCast(@alignCast(ctx));
+    matmulKSlice(c.a, c.b, c.dst, id, n);
+}
+
+// k-split at decode, j-split at prefill only because its scratch would be 151 mb
+pub fn matmulPool(a: Tensor, b: Tensor, dst: []f32, pool: ?*Pool) (TensorError || std.mem.Allocator.Error)!Tensor {
     if (a.rank != 2 or b.rank != 2) return TensorError.NotAMatrix;
     if (!a.isContiguous() or !b.isContiguous()) return TensorError.NotContiguous;
     if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
     if (dst.len != a.shape[0] * b.shape[1]) return TensorError.ShapeMismatch;
 
+    const N = b.shape[1];
+
     if (pool) |pl| {
-        // a stack local, safe only because run blocks until every worker reports
-        var c = context{ .a = a, .b = b, .dst = dst };
-        pl.run(.{ .func = matmulJob, .ctx = &c });
+        // scratch is n*M*N floats: 147 kb at M=1, 151 mb at a 1024-token prefill
+        if (a.shape[0] == 1 and pl.n > 1) {
+            const partial = try pl.scratchFor(pl.n * N);
+            // a stack local, safe only because run blocks until every worker reports
+            var c = context{ .a = a, .b = b, .dst = partial };
+            pl.run(.{ .func = matmulKJob, .ctx = &c });
+            // f32 addition is not associative, so this answer depends on pl.n
+            @memcpy(dst[0..N], partial[0..N]);
+            for (1..pl.n) |w| {
+                for (dst[0..N], partial[w * N ..][0..N]) |*d, s| d.* += s;
+            }
+        } else {
+            var c = context{ .a = a, .b = b, .dst = dst };
+            pl.run(.{ .func = matmulJJob, .ctx = &c });
+        }
     } else {
-        matmulSlice(a, b, dst, 0, 1);
+        matmulJSlice(a, b, dst, 0, 1);
     }
 
-    return tensors.Tensor.init(dst, &.{ a.shape[0], b.shape[1] });
+    return tensors.Tensor.init(dst, &.{ a.shape[0], N });
 }
 
 // columns [thread_id*N/n, (thread_id+1)*N/n) of the output. no guards, the caller checked
@@ -105,6 +149,7 @@ fn matmulTSlice(a: Tensor, b: Tensor, dst: []f32, thread_id: usize, n: usize) vo
 
     for (0..M) |i| {
         const a_off = i * K;
+        // (t+1)N/n is also worker t+1's j0, so the strips tile [0,N) with no gap
         const j0 = thread_id * N / n;
         const j1 = (thread_id + 1) * N / n;
         for (j0..j1) |j| {
@@ -1179,6 +1224,49 @@ test "matmul: the pooled path is bit identical to the serial one" {
         var got: [M * N]f32 = @splat(-1);
         _ = try matmulPool(a, b, &got, pool);
         try std.testing.expectEqualSlices(f32, &want, &got);
+    }
+}
+
+test "matmul: one row takes the k-split, close but not identical" {
+    const M = 1;
+    const K = 101; // prime, so every thread count leaves a remainder in k too
+    const N = 97;
+    var abuf: [M * K]f32 = undefined;
+    var bbuf: [K * N]f32 = undefined;
+    for (&abuf, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 5) % 9)) * 0.1 - 0.4;
+    for (&bbuf, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 13) % 19)) * 0.1 - 0.9;
+    const a = try Tensor.init(&abuf, &.{ M, K });
+    const b = try Tensor.init(&bbuf, &.{ K, N });
+
+    var want: [M * N]f32 = @splat(0);
+    _ = try matmul(a, b, &want);
+    var scale: f32 = 0;
+    for (want) |w| scale = @max(scale, @abs(w));
+
+    for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |n| {
+        const pool = try Pool.init(std.testing.allocator, n);
+        defer pool.deinit();
+        // -1, not 0: a column nobody reduced shows up instead of passing for a sum
+        var got: [M * N]f32 = @splat(-1);
+        _ = try matmulPool(a, b, &got, pool);
+        for (got, want) |g, w| try std.testing.expect(@abs(g - w) / scale < 1e-5);
+    }
+}
+
+test "matmul: the k-split scratch survives a shrinking N" {
+    // one pool, two shapes: the second call must not reuse the first N's length
+    const pool = try Pool.init(std.testing.allocator, 4);
+    defer pool.deinit();
+    inline for ([_][2]usize{ .{ 3, 64 }, .{ 3, 16 }, .{ 3, 64 } }) |kn| {
+        const K = kn[0];
+        const N = kn[1];
+        var abuf: [K]f32 = @splat(1);
+        var bbuf: [K * N]f32 = @splat(2);
+        const a = try Tensor.init(&abuf, &.{ 1, K });
+        const b = try Tensor.init(&bbuf, &.{ K, N });
+        var got: [N]f32 = @splat(-1);
+        _ = try matmulPool(a, b, &got, pool);
+        for (got) |g| try std.testing.expectEqual(@as(f32, 6), g);
     }
 }
 

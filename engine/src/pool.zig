@@ -22,6 +22,8 @@ pub const Pool = struct {
     done: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
     target: u64 = 0,
+    // the k-split's n private output slabs, grown on demand and reused every call
+    scratch: []f32 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, n: usize) !*Pool {
         if (n == 0) return error.invalidSize;
@@ -72,7 +74,18 @@ pub const Pool = struct {
             th.join();
         }
         self.gpa.free(self.threads);
+        self.gpa.free(self.scratch);
         self.gpa.destroy(self);
+    }
+
+    // never shrinks, and the old contents are scrap, so free then alloc beats realloc
+    pub fn scratchFor(self: *Pool, floats: usize) ![]f32 {
+        if (self.scratch.len < floats) {
+            self.gpa.free(self.scratch);
+            self.scratch = &.{};
+            self.scratch = try self.gpa.alloc(f32, floats);
+        }
+        return self.scratch[0..floats];
     }
 
     pub fn run(self: *Pool, job: Job) void {
