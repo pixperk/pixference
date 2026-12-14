@@ -1083,9 +1083,11 @@ expVec accuracy, 11700 points over -80..80
   matmulT on 3 threads           8.75   114.3
   matmul on 12 threads, j        7.78   128.5
   matmul on 12 threads, k        4.58   218.2
-  gelu through expVec            4.42   226.0
+  gelu through expVec            4.36   229.4
 
-  the roof, twelve threads       2.11    473      at 47.7%
+  the roof, twelve threads       2.11    473      at 48.4%
+
+  229.4 is the median of 9 runs, range 209.7 to 234.8
 ```
 
 ### 4. every version of the two kernels

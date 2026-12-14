@@ -6,7 +6,7 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates at 226 tokens a second on twelve threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
+GPT-2 runs end to end and generates at 229 tokens a second on twelve threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -14,7 +14,7 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, identical ids to PyTorch. 226 tokens/second
+generation           greedy, identical ids to PyTorch. 229 tokens/second
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
@@ -38,7 +38,7 @@ export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/
 cd engine
 # -Doptimize matters: Debug is 31x slower, 3.3 tok/s against 103 on one thread
 zig build -Doptimize=ReleaseFast
-# --threads defaults to 1. the 226 tok/s on this page is --threads 12
+# --threads defaults to 1. the 229 tok/s on this page is --threads 12
 ./zig-out/bin/engine $PIX_WEIGHTS --threads 12 1169 3797 3332
 zig build test     # 125 tests
 zig build bench    # always ReleaseFast
@@ -151,7 +151,7 @@ to PyTorch at every stage.
 | + `matmulT` across 3 threads | `8.75` | `114.3` | `30.3%` |
 | + `matmul` across 12 threads, j-split | `7.78` | `128.5` | `27.1%` |
 | + `matmul` across 12 threads, k-split | `4.58` | `218.2` | `46.1%` |
-| + `gelu` through a hand written `exp` | `4.42` | `226.0` | `47.7%` |
+| + `gelu` through a hand written `exp` | `4.36` | `229.4` | `48.4%` |
 | **one core, 81 GB/s** | `6.11` | `164` | roof for the first four |
 | **three threads, 187 GB/s** | `2.65` | `378` | roof for row five |
 | **twelve threads, 234 GB/s** | `2.11` | `473` | roof for the last three |
@@ -176,7 +176,46 @@ the threads. Threads buy a share of one memory controller, not cores.
 ### the optimisations
 
 Each of these has its full working, with the code at every stage, in
-[PROGRESS.md](PROGRESS.md).
+[PROGRESS.md](PROGRESS.md). What each one actually bought, measured by checking
+every commit out into its own worktree and timing the binary directly
+(`ref/ablation.sh`, 128 greedy tokens, five runs, median):
+
+![what each change bought](ref/ablation.svg)
+
+| step | commit | 1 thread | 3 threads | 12 threads | best | gain |
+| --- | --- | --- | --- | --- | --- | --- |
+| kv cache, one scalar accumulator | `34f9ae8` | `44.6` | na | na | **44.6** | baseline |
+| `matmulT`: 4 x `@Vector(4, f32)` | `3d1cce9` | `103.8` | na | na | **103.8** | **2.33x** |
+| thread pool, `matmulT` by column | `cbf050d` | `101.2` | `111.3` | `99.5` | **111.3** | **1.07x** |
+| `matmul` split by `j` | `3690406` | `100.2` | `115.2` | `127.9` | **127.9** | **1.15x** |
+| `matmul` split by `k` at decode | `4d62836` | `104.0` | na | `227.8` | **227.8** | **1.78x** |
+| `gelu` as `x*sigmoid`, `@exp` | `2420a76` | `105.0` | na | `225.3` | **225.3** | **0.99x** |
+| `expVec`, hand written `exp` | `d204478` | `104.8` | na | `238.5` | **238.5** | **1.06x** |
+
+`5.35x` over the day 5 baseline. Every build generates the same tokens as the
+current one, which match PyTorch. The `na` cells are commits where `--threads`
+did not exist yet, not measurements of zero. The last row reads `238.5` against
+the `229.4` in the headline table because the whole sweep ran in one quiet
+window; the rows are comparable with each other, not with runs taken hours apart.
+
+Four things that table says and the narrative below does not:
+
+**The `@Vector` accumulators bought more than everything else combined**, `2.33x`,
+and they are the only change that works on a single thread.
+
+**The thread pool, on its own, was a regression at twelve threads**: `99.5`
+against `101.2` on one. It only earned anything at three, and it did not pay for
+itself until `matmul` was split too, because eleven workers spinning on `isb` tax
+every kernel that is not threaded.
+
+**The sigmoid rewrite bought nothing end to end**, `0.99x`. It was a real `1.45x`
+on the kernel, `28.60` to `19.68` us, but `gelu` was 6% of a token, so 45% of 6%
+vanished into run-to-run spread. `expVec` is the same shape: `13.8x` on the
+kernel, `1.06x` on the clock.
+
+**Read the 1-thread column downward**: `44.6`, `103.8`, `101.2`, `100.2`, `104.0`,
+`105.0`, `104.8`. It is flat after step 2. Four of the six changes do nothing at
+all on one core, and the entire climb from `104` to `229` is threads.
 
 **The KV cache**, `460.5` to `21.3` ms. Without it, step `t` recomputes the whole
 prefix: `O(n^2)` total and `O(n)` per token. The surprise was where the win
@@ -333,16 +372,20 @@ PROGRESS.md                  a running log
 
 `safetensors.zig` does not know that `wte.weight` exists, and `tensors.zig` does not know what a matmul is. Anything model-specific lives above all three.
 
-`ref/` holds the answer keys, three scripts that print numbers the Zig side has to reproduce:
+`ref/` holds the answer keys, the scripts that print numbers the Zig side has to
+reproduce, and the harnesses that time it:
 
 ```
 peek.py           downloads the weights, lists the tensors, prints first values
 matmul_check.py   matmuls with integer inputs, so the comparison needs no tolerance
 trace.py          a from-scratch GPT-2 forward pass, every intermediate printed
+greedy.py         the generation answer key: greedy ids, one prompt or a REPL
 tok.py            encode and decode, until pixference has its own BPE
 gen.sh            one prompt through the engine, checked against pytorch
-greedy.py         the generation answer key: greedy ids, one prompt or a REPL
 predict.sh        tokenize, run the engine, decode the prediction
+speed.sh          greedy decode at three lengths, PIX_THREADS picks the count
+ablation.sh       every speed commit in its own worktree, built and timed
+ablation_svg.py   draws ablation.svg from ablation.md, so the two cannot drift
 ```
 
 `greedy.py` is the stricter check of the two answer keys. `trace.py` compares
