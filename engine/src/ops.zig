@@ -9,6 +9,7 @@ const tensors = @import("tensors.zig");
 const Tensor = tensors.Tensor;
 const TensorError = tensors.TensorError;
 const V = @Vector(4, f32);
+const U = @Vector(4, u32);
 const Pool = @import("pool.zig").Pool;
 
 // -------------------------------------------------------------------------
@@ -313,17 +314,73 @@ pub fn addBias(bias: Tensor, acc: []f32) TensorError!void {
 // elementwise
 // -------------------------------------------------------------------------
 
+// e^x = 2^(x*log2e) = 2^n * 2^f, n an integer and f in [-1/2, 1/2]
+fn expVec(input: V) V {
+    // the bit trick has no overflow check: past 80 the exponent field carries into the sign
+    const v = std.math.clamp(input, @as(V, @splat(-80)), @as(V, @splat(80)));
+    const log2e = @as(V, @splat(0x1.715476p+0));
+    // 1.5*2^23, where an f32's ulp is exactly 1, so adding rounds to the nearest integer
+    const magic_number = @as(V, @splat(0x1.8p23));
+
+    // one add does the rounding: z carries n in its low mantissa bits
+    const z = @mulAdd(V, v, log2e, magic_number);
+    const n = z - magic_number;
+
+    // ln2 in two pieces: hi's low 8 mantissa bits are zero, so n*hi is exact
+    const ln2_hi = @as(V, @splat(0x1.62e4p-1));
+    const ln2_lo = @as(V, @splat(0x1.7f7d1cp-20));
+
+    // b = v - n*ln2, the leftover the polynomial takes. never bigger than ln2/2
+    const t = @mulAdd(V, -n, ln2_hi, v);
+    const b = @mulAdd(V, -n, ln2_lo, t);
+
+    // e^b - 1 on |b| < ln2/2: taylor's 1, 1/2, 1/6, 1/24, 1/120 with minimax nudges
+    const c1 = @as(V, @splat(0x1.ffffecp-1));
+    const c2 = @as(V, @splat(0x1.fffdb6p-2));
+    const c3 = @as(V, @splat(0x1.555e66p-3));
+    const c4 = @as(V, @splat(0x1.573e2ep-5));
+    const c5 = @as(V, @splat(0x1.0e4020p-7));
+
+    // p1 and p2 do not depend on each other, so the chain is 3 deep, not 5
+    const u = b * b;
+    const p1 = @mulAdd(V, c3, b, c2);
+    const p2 = @mulAdd(V, c5, b, c4);
+    const mid = @mulAdd(V, p2, u, p1);
+    const j = @mulAdd(V, mid, u, c1 * b);
+
+    const e = @as(U, @bitCast(z)) << @as(@Vector(4, u5), @splat(23));
+    const one_bits = @as(U, @bitCast(@as(V, @splat(1.0))));
+    const k = @as(V, @bitCast(one_bits +% e));
+
+    return @mulAdd(V, j, k, k);
+}
+
 // the tanh form, gpt-2's gelu_new. the erf form is off by 4.7e-4 and misses 1e-4
 pub fn gelu(x: Tensor, dst: []f32) TensorError!Tensor {
     if (!x.isContiguous()) return TensorError.NotContiguous;
     if (dst.len != x.numel()) return TensorError.ShapeMismatch;
 
-    // gpt-2's tanh form rewritten as x*sigmoid(2y), not the gelu_quick approximation
-    const sqrt_eight_by_pi: f32 = @sqrt(8.0 / std.math.pi);
-    for (x.data, 0..) |v, i| {
-        const inner_term = v * (1 + 0.044715 * v * v);
-        const z = sqrt_eight_by_pi * inner_term;
-        dst[i] = v / (1 + @exp(-z));
+    // gpt-2's tanh form as x*sigmoid(2y), not gelu_quick. the sigmoid is where
+    // expVec goes: libm's exp is one opaque call per element, which stops the
+    // whole loop vectorising, and in a zig build it resolves to compiler_rt's
+    // portable expf, about 4x slower again than the system one.
+    const k: f32 = @sqrt(8.0 / std.math.pi);
+    const c: V = @splat(k);
+    const coef: V = @splat(0.044715);
+    const one: V = @splat(1);
+
+    var i: usize = 0;
+    while (i + 4 <= x.data.len) : (i += 4) {
+        // align(1) because Tensor.data also describes the mmap, which starts at byte 14291
+        const v = @as(*align(1) const V, @ptrCast(x.data.ptr + i)).*;
+        const z = c * (v * (one + coef * v * v));
+        dst[i..][0..4].* = v / (one + expVec(-z));
+    }
+    // the tail wastes three lanes rather than keeping a second copy of the maths
+    while (i < x.data.len) : (i += 1) {
+        const v = x.data[i];
+        const z = k * v * (1 + 0.044715 * v * v);
+        dst[i] = v / (1 + expVec(@splat(-z))[0]);
     }
 
     return Tensor.init(dst, x.shape[0..x.rank]);
@@ -1736,6 +1793,44 @@ test "the row ops refuse a zero length row instead of dividing by it" {
     try std.testing.expectError(TensorError.ZeroLengthDimension, addBias(vec, &dst));
 }
 
+test "expVec: within 2.5 ulp of std.math.exp across the clamped range" {
+    // the bit trick has no brakes, so the clamp is the contract: anything past
+    // +-80 must come back as the edge, not as a wrapped sign bit.
+    const far: V = .{ -1000, -81, 81, 1000 };
+    const edge: V = .{ -80, -80, 80, 80 };
+    const a = expVec(far);
+    const b = expVec(edge);
+    // a vector index must be comptime-known, so inline for, not for
+    inline for (0..4) |i| try std.testing.expectEqual(b[i], a[i]);
+
+    // f32 eps is 1.19e-7, so 3e-7 is 2.5 ulp. a tighter bound would ask for more
+    // precision than the format holds, whatever the polynomial does.
+    var worst: f64 = 0;
+    var at: f32 = 0;
+    var x: f32 = -80;
+    while (x <= 80) : (x += 0.0137) {
+        const got = expVec(@splat(x))[0];
+        const want = @exp(@as(f64, x));
+        const rel = @abs(@as(f64, got) - want) / want;
+        if (rel > worst) {
+            worst = rel;
+            at = x;
+        }
+    }
+    std.debug.print("\n  expVec vs exp over -80..80: worst rel {d:.10} at x = {d:.3}\n", .{ worst, at });
+    try std.testing.expect(worst < 3e-7);
+
+    // exp(0) must be exactly 1, because gelu's denominator leans on it
+    try std.testing.expectEqual(@as(f32, 1.0), expVec(@splat(0))[0]);
+
+    // all four lanes independent, no cross-lane leakage
+    const mixed: V = .{ -3.5, 0, 1, 7.25 };
+    const out = expVec(mixed);
+    inline for (.{ -3.5, 0.0, 1.0, 7.25 }, 0..) |xv, i| {
+        try std.testing.expectApproxEqRel(@as(f32, @floatCast(@exp(@as(f64, xv)))), out[i], 3e-7);
+    }
+}
+
 test "gelu: the stage 12 to 13 transition" {
     // Straight out of ref/trace_output.txt: the first four values of c_fc's
     // output going in, the first four of stage 13 coming out. 1e-6, not exact:
@@ -1794,14 +1889,18 @@ test "gelu: elementwise, so the shape is irrelevant" {
     }
 
     // the three values that need no reference: zero is exact, a large
-    // positive passes through, a large negative vanishes.
+    // positive passes through, a large negative vanishes. three elements, so
+    // this is the only gelu test that exercises the scalar tail.
     var edge = [_]f32{ 0, 12, -12 };
     var dst: [3]f32 = undefined;
     const e = try Tensor.init(&edge, &.{3});
     _ = try gelu(e, &dst);
     try std.testing.expectEqual(@as(f32, 0), dst[0]);
     try std.testing.expectEqual(@as(f32, 12), dst[1]);
-    try std.testing.expectEqual(@as(f32, 0), dst[2]); // -0.0, and -0.0 == 0.0
+    // not bit-exact -0.0 any more: libm's exp used to overflow to inf here and
+    // -12/inf is -0.0. expVec clamps at 80 and never makes an inf, so this is
+    // -12/(1+e^80) = -2.2e-34. the next op multiplies it by weights of order 0.1.
+    try std.testing.expectApproxEqAbs(@as(f32, 0), dst[2], 1e-30);
 }
 
 test "gelu: guards" {
