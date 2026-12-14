@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="434" viewBox="0 0 940 434" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">
+<rect width="940" height="434" fill="#fbfaf7"/>
+<text x="24" y="42" font-size="17" font-weight="600" fill="#1b1b1a">pixference: what each change bought</text>
+<text x="24" y="62" font-size="11.5" fill="#8a8782">gpt-2 124M, greedy, 128 tokens, best thread count, median of 5 runs, each commit in its own worktree</text>
+<text x="24" y="99.0" font-size="12.5" fill="#1b1b1a">kv cache, 1 scalar accumulator</text>
+<text x="338" y="99.0" font-size="11" fill="#8a8782" text-anchor="end">34f9ae8</text>
+<rect x="350" y="82" width="86" height="26" rx="2" fill="#2f6f6b"/>
+<text x="445" y="99.0" font-size="12.5" font-weight="600" fill="#1b1b1a">44.6</text>
+<text x="916" y="99.0" font-size="12" text-anchor="end" fill="#8a8782">baseline</text>
+<text x="24" y="143.0" font-size="12.5" fill="#1b1b1a">matmulT: 4 x @Vector(4, f32)</text>
+<text x="338" y="143.0" font-size="11" fill="#8a8782" text-anchor="end">3d1cce9</text>
+<rect x="350" y="126" width="199" height="26" rx="2" fill="#2f6f6b"/>
+<text x="558" y="143.0" font-size="12.5" font-weight="600" fill="#1b1b1a">103.8</text>
+<text x="916" y="143.0" font-size="12" text-anchor="end" fill="#2f6f6b">2.33x</text>
+<text x="24" y="187.0" font-size="12.5" fill="#1b1b1a">thread pool, matmulT by column</text>
+<text x="338" y="187.0" font-size="11" fill="#8a8782" text-anchor="end">cbf050d</text>
+<rect x="350" y="170" width="214" height="26" rx="2" fill="#2f6f6b"/>
+<text x="573" y="187.0" font-size="12.5" font-weight="600" fill="#1b1b1a">111.3</text>
+<text x="916" y="187.0" font-size="12" text-anchor="end" fill="#8a8782">1.07x</text>
+<text x="24" y="231.0" font-size="12.5" fill="#1b1b1a">matmul split by j</text>
+<text x="338" y="231.0" font-size="11" fill="#8a8782" text-anchor="end">3690406</text>
+<rect x="350" y="214" width="246" height="26" rx="2" fill="#2f6f6b"/>
+<text x="605" y="231.0" font-size="12.5" font-weight="600" fill="#1b1b1a">127.9</text>
+<text x="916" y="231.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.15x</text>
+<text x="24" y="275.0" font-size="12.5" fill="#1b1b1a">matmul split by k at decode</text>
+<text x="338" y="275.0" font-size="11" fill="#8a8782" text-anchor="end">4d62836</text>
+<rect x="350" y="258" width="437" height="26" rx="2" fill="#2f6f6b"/>
+<text x="796" y="275.0" font-size="12.5" font-weight="600" fill="#1b1b1a">227.8</text>
+<text x="916" y="275.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.78x</text>
+<text x="24" y="319.0" font-size="12.5" fill="#1b1b1a">gelu as x*sigmoid, @exp</text>
+<text x="338" y="319.0" font-size="11" fill="#8a8782" text-anchor="end">2420a76</text>
+<rect x="350" y="302" width="433" height="26" rx="2" fill="#2f6f6b"/>
+<text x="792" y="319.0" font-size="12.5" font-weight="600" fill="#1b1b1a">225.3</text>
+<text x="916" y="319.0" font-size="12" text-anchor="end" fill="#c2643a">0.99x</text>
+<text x="24" y="363.0" font-size="12.5" fill="#1b1b1a">expVec, hand written exp</text>
+<text x="338" y="363.0" font-size="11" fill="#8a8782" text-anchor="end">d204478</text>
+<rect x="350" y="346" width="458" height="26" rx="2" fill="#2f6f6b"/>
+<text x="817" y="363.0" font-size="12.5" font-weight="600" fill="#1b1b1a">238.5</text>
+<text x="916" y="363.0" font-size="12" text-anchor="end" fill="#8a8782">1.06x</text>
+<text x="24" y="412" font-size="11" fill="#8a8782">tok/s, and the gain over the step above it. 5.35x over the day 5 baseline.</text>
+</svg>
