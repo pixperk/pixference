@@ -1025,6 +1025,20 @@ measured and eliminated as the reason for 4.77 standalone vs 17.02 in the engine
   the spin tax from 11 spinning workers     no: 17.02 at one thread
 ```
 
+compiler_rt is zig's runtime library, and the exponential it ships is slow.
+that is why i spent the whole evening chasing where the time was going. i
+could not use apple's expf either. i tried every way i could find and all of
+them failed. so i wrote my own expVec.
+
+```
+reaching apple's expf from the engine, every attempt failed
+
+  noinline on the wrapper        21.37 / 18.63 us, no change
+  link_libc on the exe module    no change
+  link_libc on the engine too    no change
+  extern "c" fn expf             binds the local symbol anyway
+```
+
 ### 3. writing the exponential
 
 $$e^{x} = 2^{x\log_{2}e} = 2^{n}\cdot 2^{f}, \qquad n = \operatorname{round}(x\log_{2}e),\quad f = x\log_{2}e - n$$
@@ -1358,3 +1372,13 @@ gelu, 3072 elements a layer, us/call at 12 threads
   the tanh to exp step was an exact rewrite, 1 + tanh(y) = 2*sigmoid(2y),
   and bought 1.45x. the exp to expVec step bought 13.8x.
 ```
+
+**completed:** matmulKSlice and the k-split decode path, with the pool's
+scratch buffer behind it and the j-split kept for prefill. matmulSlice
+renamed to matmulJSlice to pair with it. expVec written from the magic
+number up, and gelu rewritten four wide through it, which moved gelu's
+tests off bit-exactness. the day-one scaffolding deleted from main, the
+readme rebuilt around the per-optimisation table, speed.sh taught
+--threads, and every speed commit re-measured in its own worktree. 128
+greedy tokens at 4.36 ms each, 229.4 tokens/second on twelve threads,
+48.4% of the memory roof, ids still identical to pytorch. 125 tests.
