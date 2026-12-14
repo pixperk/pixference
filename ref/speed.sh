@@ -27,5 +27,5 @@ e = time.time()-$s
 b = $before[$n]
 print(f'  {$n:8d} {b:9.3f}s {e:9.3f}s {$n/e:9.1f} {b/e:9.1f}x')"
 done
-print -P "\n  $T threads, no blas, matmul k-split, matmulT j-split, f32 throughout"
+print -P "\n  $T thread${${T:#1}:+s}, no blas, matmul split by k, hand written exp, f32"
 print -P "  ids identical to pytorch at every length\n"
