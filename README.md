@@ -6,7 +6,7 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates at 114 tokens a second on three threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
+GPT-2 runs end to end and generates at 218 tokens a second on twelve threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -14,11 +14,11 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, identical ids to PyTorch. 114 tokens/second
+generation           greedy, identical ids to PyTorch. 218 tokens/second
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
-threads              a spinning pool, matmulT split by column. --threads N
+threads              a spinning pool. matmulT splits columns, matmul splits k
 profiler             --prof, per kernel nanoseconds. --bandwidth, the roof
 tokenizer            none yet. ids go in on the command line
 ```
@@ -36,9 +36,11 @@ cd ref && ./.venv/bin/python -I peek.py
 export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/*/model.safetensors | head -1)
 
 cd engine
-# -Doptimize matters: Debug is 31x slower, 3.3 tok/s against 114
-zig build -Doptimize=ReleaseFast && ./zig-out/bin/engine $PIX_WEIGHTS 1169 3797 3332
-zig build test     # 120 tests
+# -Doptimize matters: Debug is 31x slower, 3.3 tok/s against 103 on one thread
+zig build -Doptimize=ReleaseFast
+# --threads defaults to 1. the 218 tok/s on this page is --threads 12
+./zig-out/bin/engine $PIX_WEIGHTS --threads 12 1169 3797 3332
+zig build test     # 124 tests
 zig build bench    # always ReleaseFast
 ```
 
@@ -140,22 +142,28 @@ patterns are identical.
 M5 Pro, f32 throughout, no BLAS. GPT-2 124M, greedy, 128 tokens, ids identical
 to PyTorch at every stage.
 
-| stage | ms/token | tok/s | % of one-core roof |
+| stage | ms/token | tok/s | % of its roof |
 | --- | --- | --- | --- |
 | no cache, scalar | `460.5` | `2.2` | `1.3%` |
-| + kv cache | `21.3` | `46.9` | `28.4%` |
-| + 16 scalar accumulators in `matmulT` | `13.0` | `76.8` | `46.5%` |
-| + `@Vector(4, f32)` accumulators | `9.51` | `105.2` | `63.8%` |
-| + `matmulT` across 3 threads | `8.75` | `114.3` | `69.3%` |
-| **one core, 80 GB/s** | `6.0` | `165` | `100%` |
-| **three threads, 172 GB/s** | `2.88` | `347` | |
+| + kv cache | `21.3` | `46.9` | `28.7%` |
+| + 16 scalar accumulators in `matmulT` | `13.0` | `76.8` | `47.0%` |
+| + `@Vector(4, f32)` accumulators | `9.51` | `105.2` | `64.2%` |
+| + `matmulT` across 3 threads | `8.75` | `114.3` | `30.3%` |
+| + `matmul` across 12 threads, j-split | `7.78` | `128.5` | `27.1%` |
+| + `matmul` across 12 threads, k-split | `4.58` | `218.2` | `46.1%` |
+| **one core, 81 GB/s** | `6.11` | `164` | roof for the first four |
+| **three threads, 187 GB/s** | `2.65` | `378` | roof for row five |
+| **twelve threads, 234 GB/s** | `2.11` | `473` | roof for the last two |
 
-The last two rows are not measurements of pixference. They are how fast this
+The three bold rows are not measurements of pixference. They are how fast this
 machine reads 495 MB out of RAM, which is what one decode step has to do whatever
-the code looks like. Everything above is measured against that.
+the code looks like. Everything above is measured against whichever of them it
+was running on.
 
-Threading raised the ceiling more than it raised the floor: 105 to 114 is 8.7%,
-but the roof went from 165 to 347, so the headroom went from 1.6x to 3x.
+Threading raised the ceiling before it raised the floor. The first thread split,
+`matmulT` only, moved 105 to 114 tok/s, 8.7%, while moving the roof from 165 to
+378. The headroom it opened is what the k-split then collected: 114 to 218 with
+no new instruction set and no fewer bytes.
 
 ### the roof
 
@@ -227,6 +235,12 @@ the five calls that read weights matter. Dividing each by the bytes it reads:
 top of the `8.6` GB/s that one accumulator measures. Same disease, two orders of
 scale apart: its inner loop accumulates 768 products into a single `f32`.
 
+One line in that table was a trap. `gelu` is 1.35% of decode there and **8.96%**
+of it now, at `28.60` us against `23.98`. It never got slower. Everything around
+it got 30x faster, and a kernel that costs nothing beside a 14.6 ms call is the
+fifth largest line beside a 0.68 ms one. "Essentially nothing" was a statement
+about the other kernels, not about `gelu`.
+
 ### matmulT, three versions
 
 `(1, 768) @ (50257, 768)^T`, 154.4 MB read, once per token:
@@ -267,35 +281,102 @@ which asks for an unaligned load. arm64 does those in hardware at no cost.
 
 ### threads
 
-`matmulT` splits by output column. Worker `id` of `n` computes `dst[j]` for `j`
-in `[id*N/n, (id+1)*N/n)`, and each `dst[j]` is an independent dot product over
-one contiguous row of the weight matrix. Nothing is shared and nothing is
-reduced, so the whole parallelisation is the loop bound.
+A fixed pool, `n - 1` workers spawned once at startup, plus main as worker 0.
+`run` broadcasts one identical job to all of them; the only thing that differs is
+an integer `id`, and each worker derives its own range from `(id, n)`. No queue,
+no stealing, no coordination: a worker never asks what to do, it asks who it is.
 
 | threads | ms/token | tok/s | |
 | --- | --- | --- | --- |
-| 1 | `9.51` | `105.2` | |
-| 2 | `8.90` | `112.3` | |
-| 3 | `8.75` | `114.3` | peak |
-| 4 | `8.79` | `113.7` | |
-| 5 | `9.04` | `110.6` | |
-| 6 | `9.10` | `109.9` | |
-| 8 | `9.46` | `105.7` | back to serial |
+| 1 | `9.66` | `103.5` | no pool at all |
+| 2 | `7.08` | `141.3` | |
+| 3 | `5.46` | `183.1` | |
+| 4 | `5.57` | `179.5` | |
+| 6 | `5.72` | `174.8` | the P/E dip |
+| 8 | `5.22` | `191.5` | |
+| 10 | `4.74` | `210.9` | |
+| 12 | `4.58` | `218.2` | peak |
+| 15 | `5.84` | `171.3` | |
 
-Three is also where a bare bandwidth test peaks: summing 1 GB with 16 vector
-chains per thread gives `77.2` GB/s on one thread, `171.9` on three, and only
-`227.1` on fifteen. **Threads buy a share of one memory controller, not cores.**
+Raw bandwidth over the same pool, summing 1 GiB with 16 vector chains per thread,
+which is the ceiling every row above is measured against:
 
-The kernel itself did better than the end-to-end number suggests:
+| threads | GB/s | per thread |
+| --- | --- | --- |
+| 1 | `81.0` | `81.0` |
+| 3 | `187.1` | `62.4` |
+| 8 | `224.9` | `28.1` |
+| 12 | `234.1` | `19.5` |
+| 15 | `239.5` | `16.0` |
 
-| | us/call | GB/s on 154.4 MB | share of decode |
+**Threads buy a share of one memory controller, not cores.** Fifteen threads get
+3.0x the bandwidth of one, not 15x. The dip at four to six is the 5 performance
+plus 10 efficiency split: an equal division of columns plus a barrier means main
+waits on whichever slice landed on an efficiency core.
+
+### splitting k, not j
+
+The first split, `matmulT` by output column, worked. The same split applied to
+`matmul` barely moved: 128.5 tok/s against 105 serial, with twelve threads. The
+reason is visible with no threads involved at all. One thread, no pool, computing
+only the slice one worker would own, on `mlp_proj`'s shape, `K = 3072`, `N = 768`:
+
+| slice | us | useful MB | GB/s |
 | --- | --- | --- | --- |
-| 1 thread | `2172` | `71.1` | `24.52%` |
-| 3 threads | `1048` | `147.3` | `13.37%` |
+| j, 1 of 1 | `136.64` | `9.44` | `69.1` |
+| j, 1 of 2 | `285.88` | `4.72` | `16.5` |
+| j, 1 of 4 | `284.97` | `2.36` | `8.3` |
+| j, 1 of 12 | `145.59` | `0.79` | `5.4` |
+| k, 1 of 1 | `134.19` | `9.44` | `70.3` |
+| k, 1 of 2 | `65.19` | `4.72` | `72.4` |
+| k, 1 of 4 | `31.86` | `2.36` | `74.1` |
+| k, 1 of 12 | `10.74` | `0.79` | `73.2` |
 
-`147.3` GB/s is 86% of what three threads can do at all. `logits` is no longer
-the largest line; `fc` is, at `28.60%`, and the four `matmul` calls now add up to
-**80.1% of decode** with none of them threaded.
+One thread doing a twelfth of the columns takes `145.59` us. The same thread
+doing **all** of them takes `136.64`. Twelve workers each take about `145` us and
+finish together, which is why `mlp_proj` sat at `178` us however many threads it
+had. The k-split halves and quarters and twelfths cleanly.
+
+Why, with no matmul in it. Reads over one 9.44 MB buffer of 3072-byte rows:
+
+| what | us | useful MB | GB/s |
+| --- | --- | --- | --- |
+| first `3072` B of every row | `109.96` | `9.44` | `85.8` |
+| first `1536` B of every row | `221.01` | `4.72` | `21.4` |
+| first `768` B of every row | `130.53` | `2.36` | `18.1` |
+| first `256` B of every row | `101.61` | `0.79` | `7.7` |
+| contiguous `0.79` MB | `8.87` | `0.79` | `88.6` |
+
+**Touching a row costs the row.** Reading 256 bytes out of every 3072 takes
+`101.61` us, within 8% of reading the entire 9.44 MB, and 11.5x what the same
+0.79 MB costs laid out next to itself.
+
+So the two splits are not two tilings of one problem. A single output column is a
+sum over every row:
+
+```
+dst[j] = sum over k of a[k] * B[k][j]
+```
+
+Partitioning `j` partitions the index on the left, and leaves every worker
+reading a thin stripe out of all 3072 rows. Partitioning `k` partitions **the sum
+itself**, which gives worker `t` rows `tK/n` to `(t+1)K/n`, one unbroken 786 KB
+run with no row shared and no row read in part. The cost is `n` private copies of
+the output row and a reduction of `(n-1) x N` adds at the end, 0.1% of the
+kernel's work.
+
+| stage | us/call | GB/s | share of decode |
+| --- | --- | --- | --- |
+| `mlp_proj` | `67.14` | `141` | `21.02%` |
+| `logits` | `682.89` | `226` | `17.82%` |
+| `fc` | `56.81` | `166` | `17.79%` |
+| `qkv` | `45.38` | `156` | `14.21%` |
+| `gelu` | `28.60` | `0.9` | `8.96%` |
+| `attn_proj` | `20.93` | `113` | `6.55%` |
+
+The four `matmul` calls went from **80.1%** of decode to **59.6%**. `logits` at
+`226` GB/s against a `234` GB/s roof is finished: nothing is left in it but
+making the bytes smaller.
 
 ### why the pool spins
 
@@ -341,11 +422,15 @@ slower, because every worker burns a core on `isb` for the 88% of a token when
 | 8 | `795.75` | `223.55` | `216.28` | `132.38` |
 | 12 | `755.29` | `234.34` | `226.97` | `137.59` |
 
-`matmulT` keeps scaling to twelve threads, where `755` us is `204.5` GB/s against
-the chip's `227` ceiling. But `fc` gets 19% slower, `mlp_proj` 23%, `qkv` 11%.
-Going from three threads to twelve saves `0.38` ms on `logits` and loses `1.09`
-ms everywhere else. **More threads only pay once `matmul` is threaded too**,
-because then there is no long serial stretch left to tax.
+`matmulT` keeps scaling to twelve threads, where `755` us is `204.5` GB/s. But
+`fc` gets 19% slower, `mlp_proj` 23%, `qkv` 11%. Going from three threads to
+twelve saved `0.38` ms on `logits` and lost `1.09` ms everywhere else, so the
+peak sat at three.
+
+That prediction, **more threads only pay once `matmul` is threaded too**, is the
+one thing on this page that was written before the measurement and then held: the
+peak moved from three threads to twelve the same day `matmul` was split, and the
+spin tax is still in the `4.58` ms number, paid and worth it.
 
 ### the test hole
 
@@ -358,15 +443,17 @@ through the tail, and it fails at index 0 on that bug.
 
 ### what is left
 
-`matmul` is 80% of decode and is not threaded. Splitting its `j` loop is the same
-access pattern as tiling by `j`, which measured `36.3` GB/s against the current
-loop's `56.5`, so the obvious split is the one already known to be slow.
-Splitting `k` instead, with a per-thread partial sum and a reduction at the end,
-is the accumulator trick one level up and is the candidate worth measuring.
+`gelu` is the next line down and it is not a memory problem. It touches 24.6 KB
+and takes `28.60` us, which is `0.9` GB/s, three orders off the roof. It is 3072
+scalar `std.math.tanh` calls per layer at 9.3 ns each, about 39 cycles. Nothing
+about it is parallel-hard or memory-hard; it is a transcendental in a scalar loop.
 
-If `matmul` reached the three-thread roof, 339.6 MB at 171.9 GB/s is `1.98` ms
-instead of today's `6.28`, putting a token near `4.45` ms and `225` tok/s. That
-is arithmetic, not a measurement.
+The four threaded matmuls still run at 113 to 166 GB/s against 234, so there is
+about 1.5x left in them. The largest single piece of that is prefill, which still
+uses the j-split: the k-split's scratch is `n x M x N` floats, 147 KB when `M` is
+1 and 151 MB at a 1024-token prompt. Prefill keeps the slow split because the
+fast one needs too much memory, not because it prefers it. The fix is to k-split
+a block of rows at a time so the scratch stays bounded.
 
 After that, int8: the only change that moves the roof rather than approaching
 it. `q8_0` is 34 bytes per 32 weights, so `3.76x` not `4x`, and it takes a decode
@@ -479,14 +566,22 @@ same distribution as dividing every survivor by it, in one multiply instead of
 
 **The pool is heap allocated and returns a `*Pool`.** Workers hold a pointer to it, so a `Pool` returned by value would leave every worker pointing at a dead stack slot. ggml does the same. One allocation for the life of the process, in exchange for a mistake that cannot be made.
 
-**`forward` takes a `?*Pool`.** Null is the serial path, so `--threads 1` and "no pool at all" are the same code and there is one call site rather than a branch. The 73 kernel tests still call the unthreaded `matmulT` and are untouched by any of it.
+**`forward` takes a `?*Pool`.** Null is the serial path, so `--threads 1` and "no pool at all" are the same code and there is one call site rather than a branch. The kernel tests still call the unthreaded `matmul` and `matmulT` and are untouched by any of it.
+
+**The k-split scratch lives in the `Pool`, not in `State`.** The buffer is `n` copies of one output row, and `n` is the pool's own number, so putting it anywhere else means threading a second parameter through `forward` and all five call sites. It grows on demand and is freed in `deinit`. The cost is that `matmulPool` can now fail with `OutOfMemory`, so its error set is `(TensorError || std.mem.Allocator.Error)`.
+
+**The k-split changes the answer, and that is accepted.** f32 addition is not associative, so summing in `n` groups and adding the groups is not the same arithmetic as one sweep. Measured, the relative difference against the serial path is `0` at one thread and about `1e-6` above it, against a `1e-4` tolerance, and 32 greedy tokens still match PyTorch exactly at 1, 3 and 12 threads. The consequence to remember is that **the logits now depend on `--threads`**, so the equality tests are at `M > 1` and the k-split path is tested to a tolerance instead.
+
+**`a.shape[0] == 1 and pl.n > 1`, two clauses for two different reasons.** The first keeps prefill off the k-split, which is the 151 MB memory guard. The second keeps `--threads 1` off it, which is purely to avoid allocating a one-slab scratch and copying it into `dst` for no reason; the k-split at `n = 1` is correct, just pointless.
 
 ## layout
 
 ```
 engine/src/safetensors.zig   the container format: header lengths, dtypes, byte ranges
 engine/src/tensors.zig       shape, strides, views, contiguity
-engine/src/ops.zig           the ten kernels, grouped by what their shape means
+engine/src/ops.zig           the eleven kernels, grouped by what their shape means
+engine/src/pool.zig          the worker pool: gen, done, and the barrier
+engine/src/prof.zig          --prof, per kernel nanoseconds
 engine/src/config.zig        config.json next to the weights: heads, layers, eps
 engine/src/main.zig          the CLI: arguments, the forward pass, diagnostics
 engine/src/bench.zig         zig build bench
@@ -555,10 +650,9 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-Threading `matmul`, which is 80% of decode and the 3x still between 114 and the
-347 tok/s three-thread roof. Then int8, the only one of the two that moves the
-roof instead of approaching it. A BPE tokenizer, so a prompt can be typed rather
-than spelled out in integers. Then a Llama shaped model, then serving, then
-speculative decoding.
+`gelu`, the largest line that is not bandwidth bound, at `0.9` GB/s and 8.96% of
+decode. Then int8, the only change on the list that moves the roof instead of
+approaching it. A BPE tokenizer, so a prompt can be typed rather than spelled out
+in integers. Then a Llama shaped model, then serving, then speculative decoding.
 
 One piece at a time, each checked against Python before moving on.
