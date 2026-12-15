@@ -21,6 +21,34 @@ pub fn main(init: std.process.Init) !void {
         opt.seed, opt.temperature, opt.top_k, opt.top_p, opt.max_new, opt.threads,
     });
 
+    // the other roof: f32 fmas with nothing in memory left to wait for
+    if (opt.flops) {
+        const pool: ?*engine.pool.Pool = if (opt.threads > 1)
+            try engine.pool.Pool.init(arena, opt.threads)
+        else
+            null;
+        defer if (pool) |p| p.deinit();
+
+        var c = FlopsCtx{
+            .iters = 100_000_000,
+            // not a literal, and under 1 so the chains settle instead of going inf
+            .mul = 1.0 / @as(f32, @floatFromInt(args.len)),
+            .sink = try arena.alloc(f32, opt.threads),
+        };
+        const t0 = std.Io.Clock.now(.awake, io);
+        if (pool) |p| p.run(.{ .func = flopsJob, .ctx = &c }) else flopsJob(&c, 0, 1);
+        const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+
+        const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
+        const flops = @as(f64, @floatFromInt(c.iters * CHAINS * LANES * 2 * opt.threads));
+        var sink: f32 = 0;
+        for (c.sink) |x| sink += x;
+        print("flops: {d} threads ; {d:.2}ms ; {d:.1} GFLOP/s ; {d:.1} per thread ; sink = {d}\n", .{
+            opt.threads, ms, flops / (ms * 1e6), flops / (ms * 1e6) / @as(f64, @floatFromInt(opt.threads)), sink,
+        });
+        return;
+    }
+
     // mmap, not read: the 548 MB is paged in on demand and every tensor below
     // is a view into it. hence align(1) and const all the way down
     var archive = engine.safetensors.open(arena, io, tensor_path) catch |err| {
@@ -121,6 +149,35 @@ pub fn main(init: std.process.Init) !void {
 }
 const Tensor = engine.tensors.Tensor;
 
+pub const CHAINS = 16; // enough in flight that no fma waits for the one before
+pub const LANES = 4;
+
+const FlopsCtx = struct {
+    iters: usize,
+    mul: f32,
+    sink: []f32, // one slot a thread, so the chains cannot be dropped as dead
+};
+
+fn flopsJob(ctx: *anyopaque, id: usize, n: usize) void {
+    _ = n;
+    const c: *FlopsCtx = @ptrCast(@alignCast(ctx));
+    c.sink[id] = flopChain(c.mul, c.iters);
+}
+
+fn flopChain(mul: f32, iters: usize) f32 {
+    const V = @Vector(4, f32);
+    const m: V = @splat(mul);
+    var acc: [CHAINS]V = undefined;
+    inline for (0..CHAINS) |j| acc[j] = @splat(@as(f32, @floatFromInt(j)));
+    for (0..iters) |_| {
+        inline for (0..CHAINS) |j| acc[j] = @mulAdd(V, m, m, acc[j]);
+    }
+    // consuming the chains is the only reason they are not dead code
+    var total: V = @splat(0);
+    inline for (0..CHAINS) |j| total += acc[j];
+    return @reduce(.Add, total);
+}
+
 // defaults are roughly the common api ones. temperature 0 is greedy and
 // reproduces ref/greedy.py exactly; top-k 0 and top-p 1 each turn that cut off
 const Opts = struct {
@@ -132,6 +189,7 @@ const Opts = struct {
     ids: []u64 = &.{}, // the prompt, then room for max_new more
     n_prompt: usize = 0,
     bandwidth: bool = false, // measure the mapping read speed, do not generate
+    flops: bool = false, // measure the f32 fma roof, do not generate
     prof: bool = false, // per kernel timings, printed at exit
     threads: usize = 1, // total threads including main, 1 means no pool
 };
@@ -145,6 +203,7 @@ fn usage() noreturn {
     print("  --seed N      rng seed, so a run can be repeated    (default 42)\n", .{});
     print("  --max-new N   how many tokens to generate           (default 32)\n", .{});
     print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
+    print("  --flops       time f32 fmas out of l1, then exit\n", .{});
     print("  --prof        per kernel timings, printed at exit\n", .{});
     print("  --threads N   total threads including main, 1 is serial  (default 1)\n\n", .{});
     print("  engine $PIX_WEIGHTS --temp 0 1169 3797 3332    (\"the cat sat\", greedy)\n", .{});
@@ -168,6 +227,11 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         // the flags that take no value, handled before the check below
         if (std.mem.eql(u8, a, "--bandwidth")) {
             o.bandwidth = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--flops")) {
+            o.flops = true;
             i += 1;
             continue;
         }
@@ -200,7 +264,7 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         i += 2;
     }
 
-    if (o.n_prompt == 0 and !o.bandwidth) {
+    if (o.n_prompt == 0 and !o.bandwidth and !o.flops) {
         print("no token ids given\n\n", .{});
         usage();
     }
@@ -218,7 +282,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
     i = 2;
     while (i < args.len) {
         if (std.mem.startsWith(u8, args[i], "--")) {
-            const valueless = std.mem.eql(u8, args[i], "--bandwidth") or std.mem.eql(u8, args[i], "--prof");
+            const valueless = std.mem.eql(u8, args[i], "--bandwidth") or
+                std.mem.eql(u8, args[i], "--prof") or std.mem.eql(u8, args[i], "--flops");
             i += if (valueless) 1 else 2;
             continue;
         }
