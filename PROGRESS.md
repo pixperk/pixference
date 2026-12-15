@@ -1431,3 +1431,43 @@ version 2, m*1 + acc, one thread
   real           36.5 GFLOP/s
   the ceiling   134 GFLOP/s      4 pipes x 4 lanes x 2 flops x 4.2 GHz
 ```
+
+### 3. quantization, because the next step is memory
+
+- right now we are at 229.4 tokens a second, 4.36 ms a token, 48.4% of the
+  memory roof. so the next step is to optimise for memory.
+- weights take a lot of space just because they are f32, and each f32 takes 4
+  bytes. so let's do integer. an integer takes only 1 byte.
+- converting a weight into an integer makes a loss, so we also store a d, which
+  converts that integer back into the nearest float.
+
+$$\hat{w}_j = q_j \cdot d$$
+
+- the difference between that nearest float and our actual weight is the cost
+  we are paying on quantization. rounding to the nearest tick bounds it.
+
+$$|\hat{w}_j - w_j| \le \frac{d}{2}$$
+
+- d is the absolute maximum weight in the group, by 127.
+
+$$d = \frac{\max_j |w_j|}{127}$$
+
+- the 127 is what stretches the weight into the i8 range, and it does that when
+  we quantize, not when we read back. reading back is only the integer times d,
+  and the 127 is dividing inside it.
+
+$$\frac{w_j}{d} = \frac{w_j}{\max_j |w_j|} \times 127$$
+
+- and we do quantization in groups, so that the outlier for one group does not
+  hurt any other group.
+
+```
+h.0.mlp.c_fc.weight, 2359296 weights, abs max 4.587719, abs median 0.078840
+
+  per-32 amax        min 0.024634   median 0.353004   max 4.587719
+
+  one scale, tensor    max abs err 0.018062   mean abs err 0.009035
+  one scale, per 32    max abs err 0.017238   mean abs err 0.000689
+
+  q8_0 is 32 int8 and one f16 scale, 34 bytes against 128, 3.765x smaller
+```
