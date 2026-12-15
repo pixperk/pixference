@@ -128,6 +128,23 @@ pub fn main(init: std.process.Init) !void {
         null;
     defer if (pool) |p| p.deinit();
 
+    // teacher forced, one token at a time, so row t is the logits after
+    // ids[0..t]. ref/gate.sh diffs these against pytorch's
+    if (opt.score) |path| {
+        const vocab: usize = @intCast(mdl.wte.shape[0]);
+        const buf = try arena.alloc(f32, prompt_len * vocab);
+        for (0..prompt_len) |t| {
+            const row = try mdl.forward(&st, ids[t .. t + 1], t, pool);
+            @memcpy(buf[t * vocab ..][0..vocab], row.data);
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = path,
+            .data = std.mem.sliceAsBytes(buf),
+        });
+        print("score: {d} positions x {d} logits -> {s}\n", .{ prompt_len, vocab, path });
+        return;
+    }
+
     // the whole prompt in one pass, filling the cache at 0..prompt_len
     var logits_row = try mdl.forward(&st, ids[0..prompt_len], 0, pool);
 
@@ -191,6 +208,7 @@ const Opts = struct {
     bandwidth: bool = false, // measure the mapping read speed, do not generate
     flops: bool = false, // measure the f32 fma roof, do not generate
     prof: bool = false, // per kernel timings, printed at exit
+    score: ?[]const u8 = null, // every position's logits to this path, do not generate
     threads: usize = 1, // total threads including main, 1 means no pool
 };
 
@@ -205,6 +223,7 @@ fn usage() noreturn {
     print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
     print("  --flops       time f32 fmas out of l1, then exit\n", .{});
     print("  --prof        per kernel timings, printed at exit\n", .{});
+    print("  --score P     every position's logits to P, teacher forced, then exit\n", .{});
     print("  --threads N   total threads including main, 1 is serial  (default 1)\n\n", .{});
     print("  engine $PIX_WEIGHTS --temp 0 1169 3797 3332    (\"the cat sat\", greedy)\n", .{});
     std.process.exit(1);
@@ -257,6 +276,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
             o.max_new = std.fmt.parseInt(usize, v, 10) catch usage();
         } else if (std.mem.eql(u8, a, "--threads")) {
             o.threads = std.fmt.parseInt(usize, v, 10) catch usage();
+        } else if (std.mem.eql(u8, a, "--score")) {
+            o.score = v;
         } else {
             print("unknown option {s}\n\n", .{a});
             usage();
