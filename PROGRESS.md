@@ -1382,3 +1382,52 @@ readme rebuilt around the per-optimisation table, speed.sh taught
 --threads, and every speed commit re-measured in its own worktree. 128
 greedy tokens at 4.36 ms each, 229.4 tokens/second on twelve threads,
 48.4% of the memory roof, ids still identical to pytorch. 125 tests.
+
+## 2026-12-15
+
+### 1. the fma keeps a running total
+
+fmla in assembly maintains a running total. if the destination is d, then the
+thing being added is d, and the product of the two other numbers goes into it.
+so what matters is which value gets added, and we have to make sure that value
+is the accumulator. in zig that means it comes last, because @mulAdd(a, b, c)
+is a*b + c. if we follow the same shape as fmla it is one instruction. if we do
+not, the extra instructions needed to get there pile up: one to build the
+destination, one to carry the answer back out.
+
+```
+the same two flops, one operand order apart
+
+  acc[j] = @mulAdd(V, acc[j], m, one);   // acc*m + 1
+
+    fmov.4s  v21, #1.0          build the destination
+    fmla.4s  v21, v25, v3[0]    v21 = 1 + acc*m
+    mov.16b  v25, v19           the old acc is still a source
+
+  acc[j] = @mulAdd(V, m, m, acc[j]);     // m*m + acc
+
+    fmla.4s  v24, v17, v17
+
+  16 chains, 100M iterations, one thread
+
+    acc*m + 1      63.1 GFLOP/s
+    m*m + acc     107.1 GFLOP/s
+```
+
+### 2. the answer was lying
+
+the multiply inside it was cut, the multiplication with 1.0, because m times
+1.0 is the same m. so what we got, the answer, it was lying: it was actually
+half the floating point operations we had expected, because one multiply got
+cut out of every one of them. it slipped through because it sat under the
+ceiling and moved in the direction we expected, so there was nothing to make us
+suspicious.
+
+```
+version 2, m*1 + acc, one thread
+
+  loop body      16 x fadd.4s     16 instructions, 16 flops
+  printed        73.1 GFLOP/s
+  real           36.5 GFLOP/s
+  the ceiling   134 GFLOP/s      4 pipes x 4 lanes x 2 flops x 4.2 GHz
+```
