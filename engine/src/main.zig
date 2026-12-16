@@ -143,6 +143,23 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
+    if (opt.quant_check) {
+        const qm = mdl.q.?;
+        const t0 = std.Io.Clock.now(.awake, io);
+        print("\n  {s:<18} {s:>10} {s:>12} {s:>12} {s:>7}\n", .{ "tensor", "weights", "max abs", "mean abs", "over" });
+        checkQ("wte", mdl.wte, qm.wte);
+        for (mdl.blocks, qm.blocks, 0..) |b, qb, l| {
+            var buf: [32]u8 = undefined;
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.attn_w", .{l}), b.attn_w, qb.attn_w);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.attn_proj_w", .{l}), b.attn_proj_w, qb.attn_proj_w);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.fc_w", .{l}), b.fc_w, qb.fc_w);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.mlp_proj_w", .{l}), b.mlp_proj_w, qb.mlp_proj_w);
+        }
+        const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+        print("\n  checked in {d:.2}ms\n", .{@as(f64, @floatFromInt(d.toNanoseconds())) / 1e6});
+        return;
+    }
+
     // token ids off the command line. a tokenizer replaces parseArgs's number
     // reading later and nothing else has to change.
     const prompt_len = opt.n_prompt;
@@ -212,6 +229,38 @@ const Tensor = engine.tensors.Tensor;
 
 pub const CHAINS = 16; // enough in flight that no fma waits for the one before
 pub const LANES = 4;
+
+// dequantize one tensor out of the slab and diff it against the f32 it came
+// from. a wrong window is garbage, not a small error, so this separates a
+// carve bug from a quantizer bug before any kernel exists
+fn checkQ(name: []const u8, src: Tensor, qt: engine.quant.Tensor) void {
+    const print = std.debug.print;
+    var max_abs: f64 = 0;
+    var sum_abs: f64 = 0;
+    var over: usize = 0;
+
+    for (0..src.data.len / 32) |g| {
+        const w = src.data[g * 32 ..][0..32];
+        var amax: f32 = 0;
+        for (w) |x| amax = @max(amax, @abs(x));
+        const d32 = amax / 127;
+        const d16: f32 = @floatCast(qt.scales[g]);
+        // the same bound the round trip test asserts: half a step, plus the
+        // shift between the f32 grid we rounded on and the f16 we store
+        const limit: f64 = d32 / 2 + 127 * @abs(d16 - d32);
+        for (w, 0..) |x, j| {
+            const back = @as(f32, @floatFromInt(qt.q[g * 32 + j])) * d16;
+            const e: f64 = @abs(back - x);
+            max_abs = @max(max_abs, e);
+            sum_abs += e;
+            if (e > limit) over += 1;
+        }
+    }
+
+    print("  {s:<18} {d:>10} {d:>12.8} {d:>12.8} {d:>7}\n", .{
+        name, src.data.len, max_abs, sum_abs / @as(f64, @floatFromInt(src.data.len)), over,
+    });
+}
 
 const FlopsCtx = struct {
     iters: usize,
@@ -294,6 +343,7 @@ const Opts = struct {
     score: ?[]const u8 = null, // every position's logits to this path, do not generate
     q8ops: bool = false, // time i8 to f32 plus fma, do not generate
     quant: bool = false, // q8_0 the matmul weights at load, then generate as usual
+    quant_check: bool = false, // dequantize the slab and diff it against the f32, then exit
     threads: usize = 1, // total threads including main, 1 means no pool
 };
 
@@ -309,6 +359,7 @@ fn usage() noreturn {
     print("  --flops       time f32 fmas out of l1, then exit\n", .{});
     print("  --q8ops       time i8 to f32 plus fma out of l1, then exit\n", .{});
     print("  --quant       q8_0 the matmul weights at load                 (slower start)\n", .{});
+    print("  --quant-check q8_0 then diff every tensor against the f32, then exit\n", .{});
     print("  --prof        per kernel timings, printed at exit\n", .{});
     print("  --score P     every position's logits to P, teacher forced, then exit\n", .{});
     print("  --threads N   total threads including main, 1 is serial  (default 1)\n\n", .{});
@@ -348,6 +399,11 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         }
         if (std.mem.eql(u8, a, "--quant")) {
             o.quant = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--quant-check")) {
+            o.quant_check = true;
             i += 1;
             continue;
         }
@@ -394,6 +450,7 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         print("--threads must be at least 1\n\n", .{});
         usage();
     }
+    if (o.quant_check) o.quant = true; // nothing to check without the slab
 
     o.ids = try gpa.alloc(u64, o.n_prompt + o.max_new);
     var n: usize = 0;
@@ -402,7 +459,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         if (std.mem.startsWith(u8, args[i], "--")) {
             const valueless = std.mem.eql(u8, args[i], "--bandwidth") or
                 std.mem.eql(u8, args[i], "--prof") or std.mem.eql(u8, args[i], "--flops") or
-                std.mem.eql(u8, args[i], "--q8ops") or std.mem.eql(u8, args[i], "--quant");
+                std.mem.eql(u8, args[i], "--q8ops") or std.mem.eql(u8, args[i], "--quant") or
+                std.mem.eql(u8, args[i], "--quant-check");
             i += if (valueless) 1 else 2;
             continue;
         }
