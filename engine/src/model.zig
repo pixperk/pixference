@@ -139,13 +139,30 @@ pub const Model = struct {
 
         var qc: u64 = 0;
         var sc = n;
+        var maxi: u64 = 0;
+        for (list) |tensor| maxi = @max(maxi, tensor.shape[1] * tensor.shape[0]);
+        const tmp = try gpa.alloc(f32, maxi);
+        defer gpa.free(tmp);
         for (0..list.len) |i| {
             const k = list[i].shape[0] * list[i].shape[1];
             const qwindow = std.mem.bytesAsSlice(i8, slab[qc..][0..k]);
             const swindow = std.mem.bytesAsSlice(f16, slab[sc..][0 .. k / 32 * 2]);
+            var shape = list[i].shape;
 
-            try quant.quantizeQ8(list[i].data, qwindow, swindow);
-            dst[i].* = .{ .q = qwindow, .scales = swindow, .shape = list[i].shape };
+            if (i == 0) {
+                try quant.quantizeQ8(list[i].data, qwindow, swindow);
+            } else {
+                const K = list[i].shape[0];
+                const N = list[i].shape[1];
+                for (0..N) |j| {
+                    for (0..K) |kk| {
+                        tmp[j * K + kk] = list[i].data[kk * N + j];
+                    }
+                }
+                try quant.quantizeQ8(tmp[0..k], qwindow, swindow);
+                shape = .{ N, K, 1, 1 };
+            }
+            dst[i].* = .{ .q = qwindow, .scales = swindow, .shape = shape };
             qc += k;
             sc += k / 32 * 2;
         }
@@ -196,7 +213,7 @@ pub const Model = struct {
             const c_attn_b = self.blocks[l].attn_b;
 
             if (qm) |m|
-                _ = try ops.matmulQ8Pool(x_ln, m.blocks[l].attn_w, qkv_buf, pool)
+                _ = try ops.matmulQ8TPool(x_ln, m.blocks[l].attn_w, qkv_buf, pool)
             else
                 _ = try ops.matmulPool(x_ln, c_attn_w, qkv_buf, pool);
             lap.mark(.qkv);
@@ -236,7 +253,7 @@ pub const Model = struct {
             const c_proj_w = self.blocks[l].attn_proj_w;
             const c_proj_b = self.blocks[l].attn_proj_b;
             const atten_proj = if (qm) |m|
-                try ops.matmulQ8Pool(attent_out, m.blocks[l].attn_proj_w, atten_proj_buf, pool)
+                try ops.matmulQ8TPool(attent_out, m.blocks[l].attn_proj_w, atten_proj_buf, pool)
             else
                 try ops.matmulPool(attent_out, c_proj_w, atten_proj_buf, pool);
             lap.mark(.attn_proj);
@@ -257,7 +274,7 @@ pub const Model = struct {
             const c_fc_w = self.blocks[l].fc_w;
             const c_fc_b = self.blocks[l].fc_b;
             const x_fc = if (qm) |m|
-                try ops.matmulQ8Pool(x_ln2, m.blocks[l].fc_w, fc_buf, pool)
+                try ops.matmulQ8TPool(x_ln2, m.blocks[l].fc_w, fc_buf, pool)
             else
                 try ops.matmulPool(x_ln2, c_fc_w, fc_buf, pool);
             lap.mark(.fc);
@@ -272,7 +289,7 @@ pub const Model = struct {
             const mlp_proj_w = self.blocks[l].mlp_proj_w;
             const mlp_proj_b = self.blocks[l].mlp_proj_b;
             const x_mlp = if (qm) |m|
-                try ops.matmulQ8Pool(x_gelu, m.blocks[l].mlp_proj_w, mlp_proj_buf, pool)
+                try ops.matmulQ8TPool(x_gelu, m.blocks[l].mlp_proj_w, mlp_proj_buf, pool)
             else
                 try ops.matmulPool(x_gelu, mlp_proj_w, mlp_proj_buf, pool);
             lap.mark(.mlp_proj);

@@ -147,13 +147,13 @@ pub fn main(init: std.process.Init) !void {
         const qm = mdl.q.?;
         const t0 = std.Io.Clock.now(.awake, io);
         print("\n  {s:<18} {s:>10} {s:>12} {s:>12} {s:>7}\n", .{ "tensor", "weights", "max abs", "mean abs", "over" });
-        checkQ("wte", mdl.wte, qm.wte);
+        checkQ("wte", mdl.wte, qm.wte, false);
         for (mdl.blocks, qm.blocks, 0..) |b, qb, l| {
             var buf: [32]u8 = undefined;
-            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.attn_w", .{l}), b.attn_w, qb.attn_w);
-            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.attn_proj_w", .{l}), b.attn_proj_w, qb.attn_proj_w);
-            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.fc_w", .{l}), b.fc_w, qb.fc_w);
-            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.mlp_proj_w", .{l}), b.mlp_proj_w, qb.mlp_proj_w);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.attn_w", .{l}), b.attn_w, qb.attn_w, true);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.attn_proj_w", .{l}), b.attn_proj_w, qb.attn_proj_w, true);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.fc_w", .{l}), b.fc_w, qb.fc_w, true);
+            checkQ(try std.fmt.bufPrint(&buf, "h.{d}.mlp_proj_w", .{l}), b.mlp_proj_w, qb.mlp_proj_w, true);
         }
         const d = t0.durationTo(std.Io.Clock.now(.awake, io));
         print("\n  checked in {d:.2}ms\n", .{@as(f64, @floatFromInt(d.toNanoseconds())) / 1e6});
@@ -233,14 +233,24 @@ pub const LANES = 4;
 // dequantize one tensor out of the slab and diff it against the f32 it came
 // from. a wrong window is garbage, not a small error, so this separates a
 // carve bug from a quantizer bug before any kernel exists
-fn checkQ(name: []const u8, src: Tensor, qt: engine.quant.Tensor) void {
+fn checkQ(name: []const u8, src: Tensor, qt: engine.quant.Tensor, transposed: bool) void {
     const print = std.debug.print;
     var max_abs: f64 = 0;
     var sum_abs: f64 = 0;
     var over: usize = 0;
 
+    // src is (K, N) f32. the slab is the same elements, or (N, K) of them, so
+    // walk the slab's order and map each index back. 768x768 transposes to its
+    // own shape, which is why the caller says rather than the shapes
+    const K = src.shape[0];
+    const N = src.shape[1];
+
     for (0..src.data.len / 32) |g| {
-        const w = src.data[g * 32 ..][0..32];
+        var w: [32]f32 = undefined;
+        for (0..32) |p| {
+            const m = g * 32 + p;
+            w[p] = if (transposed) src.data[(m % K) * N + m / K] else src.data[m];
+        }
         var amax: f32 = 0;
         for (w) |x| amax = @max(amax, @abs(x));
         const d32 = amax / 127;
@@ -248,8 +258,8 @@ fn checkQ(name: []const u8, src: Tensor, qt: engine.quant.Tensor) void {
         // the same bound the round trip test asserts: half a step, plus the
         // shift between the f32 grid we rounded on and the f16 we store
         const limit: f64 = d32 / 2 + 127 * @abs(d16 - d32);
-        for (w, 0..) |x, j| {
-            const back = @as(f32, @floatFromInt(qt.q[g * 32 + j])) * d16;
+        for (w, 0..) |x, p| {
+            const back = @as(f32, @floatFromInt(qt.q[g * 32 + p])) * d16;
             const e: f64 = @abs(back - x);
             max_abs = @max(max_abs, e);
             sum_abs += e;
