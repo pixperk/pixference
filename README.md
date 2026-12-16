@@ -6,7 +6,17 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates at 773 tokens a second on twelve threads with `q8_0` weights, 299 in f32. Twelve hand written kernels, no dependencies, and a correctness gate that compares ids, logits and perplexity against PyTorch on the same weights.
+GPT-2 runs end to end and **currently produces 739 tokens a second** with `q8_0`
+weights, and 297 with f32 weights. Twelve hand written kernels, no dependencies,
+and a correctness gate that compares ids, logits and perplexity against PyTorch on
+the same weights.
+
+That figure is decode, batch 1, greedy, f32 activations, twelve threads on an
+M5 Pro, averaged over positions 3 to 129, median of nine runs. The engine times
+its own decode loop and prints the line itself, so nothing in it is process
+start, the memory mapping or the quantize pass. Decode slows down as the
+sequence grows, so the span is part of the number: see
+[decode has no single rate](#decode-has-no-single-rate).
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -14,14 +24,15 @@ tensor type          shape, strides, views, transpose, materialise
 kernels              embed, matmul, matmulT, layernorm, softmax, addBias,
                      gelu, addInto, scores, attnOut, argmax
 forward pass         all 12 blocks, checked stage by stage against PyTorch
-generation           greedy, identical ids to PyTorch. 229 tokens/second
+generation           greedy, identical ids to PyTorch. 297 tok/s in f32
 sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
 threads              a spinning pool. matmulT splits columns, matmul splits k
-quantization         q8_0 at load, 494 MB of weights becomes 131 MB. 773 tok/s
+quantization         q8_0 at load, 494 MB of weights becomes 131 MB. 739 tok/s
 correctness gate     ids, logits and perplexity vs pytorch, survives quantizing
 profiler             --prof per kernel, --bandwidth and --flops for both roofs
+drift report         --quant prints perplexity f32 vs q8, no python needed
 tokenizer            none yet. ids go in on the command line
 ```
 
@@ -40,7 +51,7 @@ export PIX_WEIGHTS=$(ls ~/.cache/huggingface/hub/models--openai-community--gpt2/
 cd engine
 # -Doptimize matters: Debug is 31x slower, 3.3 tok/s against 103 on one thread
 zig build -Doptimize=ReleaseFast
-# --threads defaults to 1. the 229 tok/s on this page is --threads 12
+# --threads defaults to 1. every tok/s on this page is --threads 12
 ./zig-out/bin/engine $PIX_WEIGHTS --threads 12 1169 3797 3332
 zig build test     # 130 tests
 zig build bench    # always ReleaseFast
@@ -76,7 +87,27 @@ Six more flags exist for measuring rather than generating: `--bandwidth` and
 `--flops` time the two roofs, `--q8ops` times the quantized inner loop,
 `--quant-check` diffs the quantized weights against the f32 they came from,
 `--score` dumps every position's logits for the gate, and `--prof` reports per
-kernel nanoseconds.
+kernel nanoseconds. Every one of them, and every script in `ref/`, is documented
+in [docs/measuring.md](docs/measuring.md).
+
+Two lines come out of a normal run without asking. Every run states its terms,
+because a bare tokens-a-second figure is not comparable with anything:
+
+```
+weights q8_0 (32 weights a scale)  activations f32  batch 1  decode one token at a time
+speed: 1.352 ms a token ; 739.5 tok/s ; 127 steps, positions 3..129
+```
+
+`speed:` times the decode loop itself, so it never charges decode for process
+start, the 548 MB mmap, the quantize pass or the drift check. And `--quant` adds
+
+```
+drift: 183 tokens ; ppl f32 27.9515 ; q8 27.4639 ; -1.744% ; 1013ms
+```
+
+which teacher-forces a fixed 183-token passage down both paths in one process and
+compares perplexity. No Python, so it runs anywhere, and it reproduces
+`ref/gate.py`'s verdict against PyTorch to four decimal places.
 
 The same prompt at three settings, 32 tokens each, seed 42:
 
@@ -149,8 +180,11 @@ patterns are identical.
 
 ## the numbers
 
-M5 Pro, f32 throughout, no BLAS. GPT-2 124M, greedy, 128 tokens, ids identical
-to PyTorch at every stage.
+M5 Pro, no BLAS. GPT-2 124M, batch 1, greedy, f32 activations, ids identical to
+PyTorch at every stage. Every rate is decode only, averaged over positions 3 to
+129 of a 3-token prompt, and the last two rows carry `q8_0` weights while the rest
+are f32 throughout. Decode cost grows with sequence length, so the span matters:
+see [the position table](#decode-has-no-single-rate).
 
 | stage | ms/token | tok/s | % of its roof |
 | --- | --- | --- | --- |
@@ -162,8 +196,8 @@ to PyTorch at every stage.
 | + `matmul` across 12 threads, j-split | `7.78` | `128.5` | `27.1%` |
 | + `matmul` across 12 threads, k-split | `4.58` | `218.2` | `46.1%` |
 | + `gelu` through a hand written `exp` | `4.36` | `229.4` | `48.4%` |
-| + `q8_0` weights, one input at a time | `2.454` | `408` | `22.9%` |
-| + the same weights stored transposed | `1.293` | `773` | `43.4%` |
+| + `q8_0` weights, one input at a time | `2.413` | `414` | `23.2%` |
+| + the same weights stored transposed | `1.352` | `739` | `41.5%` |
 | **one core, 81 GB/s** | `6.11` | `164` | roof for the first four |
 | **three threads, 187 GB/s** | `2.65` | `378` | roof for row five |
 | **twelve threads, 234 GB/s** | `2.11` | `473` | roof for rows six to eight |
@@ -188,58 +222,98 @@ measures floating point add latency, not memory.** Across the pool the ceiling
 rises to `187` GB/s on three threads and `234` on twelve, which is 3.0x for 15x
 the threads. Threads buy a share of one memory controller, not cores.
 
+### decode has no single rate
+
+Every rate on this page is an average over a span of positions, because decode
+gets slower as the sequence grows. `scores` and `attn_out` walk the whole KV
+cache, and the cache gains a row every step. Same binary, same quiet machine,
+`q8_0` on twelve threads:
+
+| positions | ms a token | tok/s |
+| --- | --- | --- |
+| 3 to 9 | `1.012` | `988` |
+| 10 to 33 | `1.202` | `832` |
+| 34 to 65 | `1.307` | `765` |
+| 66 to 129 | `1.597` | `626` |
+| 130 to 193 | `2.023` | `494` |
+| 194 to 257 | `2.501` | `400` |
+| 258 to 385 | `3.238` | `309` |
+
+Those are differences of the engine's own decode clock, so no process start or
+quantize pass is in them. A least squares fit over the midpoints gives
+
+$$t(\text{pos}) = 0.974 + 0.00687 \cdot \text{pos}\ \text{ms}$$
+
+so `0.974` ms is weight-bound and position-independent, `1027` tok/s, and
+attention adds `6.87` us for every position already in the cache. The honest way
+to quote this engine is that pair, or a rate with the span it covers.
+
+`6.87` us a position is also the next thing to fix. Per position, attention reads
+$12 \times 2 \times 768 \times 4 = 73.7$ KB, which at `234` GB/s should take
+`0.32` us. **It is 22x off its roof**, which puts the KV walk ahead of `sdot` as
+the next lever, and past position 142 it is the larger of the two terms.
+
 ### the optimisations
 
 Each of these has its full working, with the code at every stage, in
 [PROGRESS.md](PROGRESS.md). What each one actually bought, measured by checking
 every commit out into its own worktree and timing the binary directly
-(`ref/ablation.sh`, 128 greedy tokens, five runs, median):
+(`ref/ablation.sh`). Each cell is measured at `--max-new 8` and `--max-new 128`,
+five runs each, median, and reported as the slope $(128-8)/(t_{128}-t_8)$, so
+process start, the 548 MB mmap, the quantize pass and prefill all cancel:
 
 ![what each change bought](ref/ablation.svg)
 
 | step | commit | 1 thread | 3 threads | 12 threads | best | gain |
 | --- | --- | --- | --- | --- | --- | --- |
-| kv cache, one scalar accumulator | `34f9ae8` | `46.2` | na | na | **46.2** | baseline |
-| `matmulT`: 4 x `@Vector(4, f32)` | `3d1cce9` | `108.1` | na | na | **108.1** | **2.34x** |
-| thread pool, `matmulT` by column | `cbf050d` | `107.8` | `111.3` | `104.1` | **111.3** | **1.03x** |
-| `matmul` split by `j` | `3690406` | `106.4` | `115.2` | `132.7` | **132.7** | **1.19x** |
-| `matmul` split by `k` at decode | `4d62836` | `106.2` | na | `235.0` | **235.0** | **1.77x** |
-| `gelu` as `x*sigmoid`, `@exp` | `2420a76` | `106.8` | na | `235.0` | **235.0** | **1.00x** |
-| `expVec`, hand written `exp` | `d204478` | `109.2` | na | `255.8` | **255.8** | **1.09x** |
-| `q8_0` weights, one input at a time | `42226d7` | `115.2` | na | `298.8` | **298.8** | **1.17x** |
+| kv cache, one scalar accumulator | `34f9ae8` | `47.4` | na | na | **47.4** | baseline |
+| `matmulT`: 4 x `@Vector(4, f32)` | `3d1cce9` | `113.0` | na | na | **113.0** | **2.38x** |
+| thread pool, `matmulT` by column | `cbf050d` | `106.8` | `116.8` | `106.5` | **116.8** | **1.03x** |
+| `matmul` split by `j` | `3690406` | `108.8` | `119.4` | `132.2` | **132.2** | **1.13x** |
+| `matmul` split by `k` at decode | `4d62836` | `110.9` | `214.7` | `259.5` | **259.5** | **1.96x** |
+| `gelu` as `x*sigmoid`, `@exp` | `2420a76` | `110.1` | `213.6` | `269.4` | **269.4** | **1.04x** |
+| `expVec`, hand written `exp` | `d204478` | `113.6` | `228.0` | `302.0` | **302.0** | **1.12x** |
+| `q8_0` weights, one input at a time | `42226d7` | `129.6` | `281.5` | `414.4` | **414.4** | **1.37x** |
+| `q8_0` weights transposed at load | `19dd92f` | `135.4` | `337.9` | `729.9` | **729.9** | **1.76x** |
 
-`6.47x` over the day 5 baseline. Every f32 build generates the same tokens as the
-current one, which match PyTorch. The `na` cells are commits where `--threads`
-did not exist yet, not measurements of zero. The numbers differ from the headline
-table because the whole sweep ran in one quiet window; the rows are comparable
-with each other, not with runs taken hours apart.
+`15.40x` over the day 5 baseline, 47.4 to 729.9. Every f32 build generates the
+same tokens as the current one, which match PyTorch; the two `q8_0` rows read `q8`
+because quantizing moves near ties on purpose, and `ref/gate.sh --quant` is what
+measures that instead. The `na` cells are commits where `--threads` did not exist
+yet, not measurements of zero.
 
-The last row is measured the same way as the others, 128 tokens of wall clock,
-which for a `--quant` build **includes the one-time 178 ms quantize pass**. At
-128 tokens that is 36% of the run, so `298.8` understates the steady-state decode
-rate of `408` by a lot. The rows stay internally comparable; that one is not
-comparable with a longer run.
+Two caveats worth knowing. The sweep runs the rows in order, so the later ones are
+measured on a warmer machine than the early ones, which understates them slightly.
+And the whole sweep ran in one window, so the rows are comparable with each other
+to about 3%, but not with figures taken hours apart: the last row's `729.9` and the
+`711` in the headline table are the same commit measured in two sessions by two
+instruments.
 
-Four things that table says and the narrative below does not:
+Five things that table says and the narrative below does not:
 
-**The `@Vector` accumulators bought more than everything else combined**, `2.34x`,
-and they are the only change that works on a single thread.
+**The `@Vector` accumulators are the largest single win before quantizing**,
+`2.38x`, and they are the only change that works on a single thread.
 
-**The thread pool, on its own, was a regression at twelve threads**: `104.1`
-against `107.8` on one. It only earned anything at three, and it did not pay for
+**The thread pool, on its own, was a regression at twelve threads**: `106.5`
+against `106.8` on one. It only earned anything at three, and it did not pay for
 itself until `matmul` was split too, because eleven workers spinning on `isb` tax
 every kernel that is not threaded.
 
-**The sigmoid rewrite bought nothing end to end**, `1.00x`. It was a real `1.45x`
-on the kernel, `28.60` to `19.68` us, but `gelu` was 6% of a token, so 45% of 6%
-vanished into run-to-run spread. `expVec` is the same shape: `13.8x` on the
-kernel, `1.06x` on the clock.
+**The sigmoid rewrite bought almost nothing end to end**, `1.04x`, which is
+inside the sweep's own spread. It was a real `1.45x` on the kernel, `28.60` to
+`19.68` us, but `gelu` was 6% of a token, so 45% of 6% disappeared. `expVec` is
+the same shape: `13.8x` on the kernel, `1.12x` on the clock.
 
-**Read the 1-thread column downward**: `46.2`, `108.1`, `107.8`, `106.4`, `106.2`,
-`106.8`, `109.2`, `115.2`. It is flat after step 2. Five of the seven changes do
-almost nothing on one core, and the entire climb from `109` to `256` is threads.
-Quantizing is the only one of them that moves the single-thread number at all,
-`109.2` to `115.2`, because it is the only one that reads fewer bytes.
+**Read the 1-thread column downward**: `47.4`, `113.0`, `106.8`, `108.8`, `110.9`,
+`110.1`, `113.6`, `129.6`, `135.4`. It is flat after step 2. Most of the changes do
+almost nothing on one core, and the entire climb from `113` to `302` is threads.
+Quantizing is the only one that moves the single-thread number, `113.6` to `135.4`,
+because it is the only one that reads fewer bytes.
+
+**Transposing the weights beat quantizing them**, `1.76x` against `1.37x`. The
+format change cut the bytes 3.765x and bought `1.37x`; storing the same bytes in
+the order the kernel wants bought more, by not spilling 768 running sums to memory.
+The layout was worth more than the format.
 
 **The KV cache**, `460.5` to `21.3` ms. Without it, step `t` recomputes the whole
 prefix: `O(n^2)` total and `O(n)` per token. The surprise was where the win
@@ -303,10 +377,15 @@ The whole thing cost `1.744%` of perplexity, `27.4639` against PyTorch's
 
 ### what is left
 
-Matmuls are now `1016` of `1264` us a token, and **a fifth of decode is
-everything else**: `scores` at `88` us, `attn_out` at `57`, softmax at `24`,
+Matmuls are `1016` of `1264` us a token at position 68, and **a fifth of decode
+is everything else**: `scores` at `88` us, `attn_out` at `57`, softmax at `24`,
 GELU at `16`, the LayerNorms and biases and the embedding making up the rest.
 None of it was ever worth looking at before.
+
+That fifth is a fifth only at short sequences. `scores` and `attn_out` are the
+two lines that grow with position, so by position 320 they are roughly two
+thirds of a token rather than a ninth, and every figure in this section is a
+snapshot at one sequence length.
 
 `logits` is now the single largest line at `259` us, a fifth of every token, for
 one 41 MB read at 68% of roof. It is already one-output-at-a-time and already
@@ -431,8 +510,9 @@ output axis innermost keeps `N` running sums live at once, and `N` is 768 or
 pays a load and a store. In f32 that hid inside the wait for 494 MB of weights.
 At 131 MB there is no wait left to hide it in, and the same kernel fell from 63%
 of roof to 22%. Transposing at load puts the summed axis contiguous, so every
-matmul uses the one-output-at-a-time kernel that `logits` already used: `408` to
-`773` tok/s, for one slower pass over the mapping at startup, 178 ms warm.
+matmul uses the one-output-at-a-time kernel that `logits` already used: `414` to
+`730` tok/s on the ablation's instrument, for one slower pass over the mapping at
+startup, about 200 ms warm.
 
 **Only the five matmul weights, and only at decode.** Prefill keeps the f32
 j-split, because `M > 1` makes the k-split's scratch unbounded and because one
@@ -461,6 +541,7 @@ engine/src/main.zig          the CLI: arguments, the forward pass, diagnostics
 engine/src/bench.zig         zig build bench
 engine/src/root.zig          the module's front door, re-exports only
 ref/                         Python scripts that produce the expected numbers
+docs/measuring.md            every flag and script, and how to read its output
 PROGRESS.md                  a running log
 ```
 
@@ -537,6 +618,6 @@ tokenizer, so a prompt can be typed rather than spelled out in integers. Then a
 Llama shaped model, then serving, then speculative decoding.
 
 `q8_0` was the change that moved the roof rather than approaching it, and it is
-done: 495 MB a token became 131, and 229 tok/s became 773.
+done: 495 MB a token became 131, and 229 tok/s became 739.
 
 One piece at a time, each checked against Python before moving on.
