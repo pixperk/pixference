@@ -17,16 +17,17 @@ N=128
 RUNS=5
 out=$root/ref/ablation.md
 
-# step label, commit, whether --threads exists
+# step label, commit, whether --threads exists, extra flags
 # fields are |-separated: labels contain colons
 steps=(
-  "kv cache, 1 scalar accumulator|34f9ae8|0"
-  "matmulT: 4 x @Vector(4, f32)|3d1cce9|0"
-  "thread pool, matmulT by column|cbf050d|1"
-  "matmul split by j|3690406|1"
-  "matmul split by k at decode|4d62836|1"
-  "gelu as x*sigmoid, @exp|2420a76|1"
-  "expVec, hand written exp|d204478|1"
+  "kv cache, 1 scalar accumulator|34f9ae8|0|"
+  "matmulT: 4 x @Vector(4, f32)|3d1cce9|0|"
+  "thread pool, matmulT by column|cbf050d|1|"
+  "matmul split by j|3690406|1|"
+  "matmul split by k at decode|4d62836|1|"
+  "gelu as x*sigmoid, @exp|2420a76|1|"
+  "expVec, hand written exp|d204478|1|"
+  "q8_0 weights, one input at a time|42226d7|1|--quant"
 )
 
 # PIX_ONLY=<sha> measures a single step and appends to the existing rows
@@ -46,10 +47,11 @@ print "reference ids: $ref_ids" > $work/log.txt
 median() { print -l $@ | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}'; }
 
 for entry in $steps; do
-  label=${entry%%\|*}
-  rest=${entry#*\|}
-  sha=${rest%%\|*}
-  has_threads=${rest#*\|}
+  parts=("${(@s:|:)entry}")
+  label=$parts[1]
+  sha=$parts[2]
+  has_threads=$parts[3]
+  extra=(${=parts[4]}) # --quant, or nothing
   dir=$work/$sha
 
   print "\n=== $label ($sha) ===" | tee -a $work/log.txt
@@ -65,9 +67,17 @@ for entry in $steps; do
   fi
 
   bin=$dir/engine/zig-out/bin/engine
-  got=$($bin "$W" --temp 0 --max-new 32 ${=ids} 2>&1 \
+  got=$($bin "$W" --temp 0 --max-new 32 $extra ${=ids} 2>&1 \
           | grep -o "next token -> [0-9]*" | awk '{print $4}' | tr '\n' ' ')
-  [[ "$got" == "$ref_ids" ]] && idcheck="ok" || idcheck="IDS DIFFER"
+  if [[ "$got" == "$ref_ids" ]]; then
+    idcheck="ok"
+  elif (( $#extra )); then
+    # q8 changes the weights, so it changes near ties. the gate measures that,
+    # not this: 159 of 183 teacher forced ids agree and perplexity moves 1.7%
+    idcheck="q8"
+  else
+    idcheck="IDS DIFFER"
+  fi
   print "  ids: $idcheck" | tee -a $work/log.txt
 
   for t in 1 12; do
@@ -75,7 +85,7 @@ for entry in $steps; do
       eval "tps_$t=na"
       continue
     fi
-    flags=(--temp 0 --max-new $N)
+    flags=(--temp 0 --max-new $N $extra)
     [[ $has_threads == 1 ]] && flags+=(--threads $t)
     $bin "$W" $flags ${=ids} >/dev/null 2>&1   # warm the mapping, discarded
     typeset -a samples
@@ -97,24 +107,45 @@ done
 git -C $root worktree prune
 
 python3 - "$work/rows.txt" "$out" <<'PY'
-import sys
-rows = [l.rstrip('\n').split('|') for l in open(sys.argv[1]) if l.strip()]
-lines = ["| step | commit | 1 thread tok/s | 12 threads tok/s | gain vs previous (best column) | ids |",
-         "| --- | --- | --- | --- | --- | --- |"]
-prev1 = prev12 = None
+import pathlib, sys
+
+rows = [l.rstrip("\n").split("|") for l in open(sys.argv[1]) if l.strip()]
+out = pathlib.Path(sys.argv[2])
+doc = out.read_text().splitlines() if out.exists() else []
+
+# the 3 thread column is not measured here any more, so carry it forward by sha
+old3 = {}
+for line in doc:
+    if line.startswith("|") and line.count("|") >= 8:
+        c = [x.strip() for x in line.strip("|").split("|")]
+        old3[c[1].strip("`")] = c[3].strip("`")
+
+def num(x):
+    try:
+        return float(x.strip("*`"))
+    except ValueError:
+        return None
+
+lines = ["| step | commit | 1 thread | 3 threads | 12 threads | best | gain vs previous | ids |",
+         "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+prev = None
 for label, sha, t1, t12, ids in rows:
-    def num(x):
-        try: return float(x)
-        except ValueError: return None
-    n1, n12 = num(t1), num(t12)
-    best = n12 if n12 is not None else n1
-    prevbest = prev12 if prev12 is not None else prev1
-    if prevbest and best:
-        gain = f"{best/prevbest:.2f}x"
-    else:
-        gain = "baseline" if prevbest is None else "n/a"
-    lines.append(f"| {label} | `{sha}` | {t1} | {t12} | {gain} | {ids} |")
-    prev1, prev12 = n1, (n12 if n12 is not None else prev12)
-open(sys.argv[2], 'w').write("\n".join(lines) + "\n")
+    t3 = old3.get(sha, "na")
+    cand = [v for v in (num(t1), num(t3), num(t12)) if v is not None]
+    best = max(cand) if cand else None
+    gain = "baseline" if prev is None else (f"**{best/prev:.2f}x**" if best and prev else "na")
+    lines.append(f"| {label} | `{sha}` | `{t1}` | `{t3}` | `{t12}` | **{best if best else 'na'}** | {gain} | {ids} |")
+    if best:
+        prev = best
+
+# splice into the document, keeping every line that is not the table
+first = next((i for i, l in enumerate(doc) if l.startswith("| step |")), None)
+if first is None:
+    out.write_text("\n".join(lines) + "\n")
+else:
+    last = first
+    while last + 1 < len(doc) and doc[last + 1].startswith("|"):
+        last += 1
+    out.write_text("\n".join(doc[:first] + lines + doc[last + 1:]) + "\n")
 print("\n".join(lines))
 PY
