@@ -1518,6 +1518,8 @@ the same 49 tensors, read in the order the kernel wants
   four blocks      757.0   1768.5    90.2 MB    119.2       51%
   all five        1016.4   2013.1   131.2 MB    129.1       55%
 
+  decode, batch 1, greedy, f32 activations, 12 threads, positions 8..128
+
   f32              3.345 ms a token    299 tokens a second
   q8, one input    2.454 ms a token    408
   q8, transposed   1.293 ms a token    773    so 2.59x over f32
@@ -1526,3 +1528,48 @@ the same 49 tensors, read in the order the kernel wants
   perplexity 27.4639 against pytorch's 27.9514, a drift of -1.744%
   matmuls are now 1016 of 1264 us, so the other fifth is everything else
 ```
+
+**completed:** quantizeQ8 and the q8_0 block layout, Model.quantize carving one
+131 MB slab for all 49 tensors, the two q8 kernels (k-split and transposed), the
+block weights transposed at load, --quant, --quant-check, --q8ops and --score,
+the three-layer correctness gate in ref/ (ids, logits, perplexity) that replaced
+the 32/32 equality check, and the ablation harness gaining a flags field.
+
+## 2026-12-16
+
+### 6. the decode loop has no single rate
+
+the decode loop has no single rate because the kv cache keeps growing every
+step. so at the start it could be 988 and later, by position 320, something
+like 309. so i do 5 runs and take the median of that for the tokens per
+second. and currently it's 739.5 tokens per second.
+
+```
+  q8_0, 12 threads, batch 1, greedy, f32 activations, one quiet machine
+  differences of the engine's own decode clock, 5 runs each, median
+
+  positions      ms a token    tok/s
+  3 to 9            1.012       988
+  10 to 33          1.202       832
+  34 to 65          1.307       765
+  66 to 129         1.597       626
+  130 to 193        2.023       494
+  194 to 257        2.501       400
+  258 to 385        3.238       309
+
+  least squares over the midpoints:  t(pos) = 0.974 + 0.00687 * pos ms
+
+  so 0.974 ms is weight bound and position independent, 1027 tok/s, and
+  attention adds 6.87 us for every position already in the cache
+
+  that walk reads 12 * 2 * 768 * 4 = 73.7 KB a position, which at 234 GB/s
+  should take 0.32 us, so 6.87 us is 22x off the roof, and it passes the
+  weight bound part at position 142
+```
+
+**completed:** the drift report (perplexity f32 against q8 on a fixed 183 token
+passage, in process, no python) printed on every --quant run, the engine timing
+its own decode loop and stating its terms, the --prof caption, the ablation
+harness moved to the slope basis with all three thread counts measured fresh and
+the transpose row added, docs/measuring.md covering every flag and script,
+speed.sh rewritten around the engine's clock, and predict.sh and gen.sh fixed.
