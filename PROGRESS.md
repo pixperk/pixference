@@ -1471,3 +1471,58 @@ h.0.mlp.c_fc.weight, 2359296 weights, abs max 4.587719, abs median 0.078840
 
   q8_0 is 32 int8 and one f16 scale, 34 bytes against 128, 3.765x smaller
 ```
+
+### 4. the running sums do not fit in registers
+
+in matrix multiplication, the normal one, the output is a running sum and we
+take one input at a time. so every output is live at once, and to hold all of
+them we do not have sufficient registers. they live in memory instead, and
+every four weights costs a load of the running sum and a store of it back. in
+f32 that hid behind the wait for the weights. once we quantize, the wait is
+3.765x smaller and the loads and stores are what we are paying for. so this
+needs to be fixed.
+
+```
+decode, 12 threads, per token, from --prof
+
+  kernel          us      bytes     GB/s   of the roof
+  logits       244.6    41.0 MB    167.7       72%    one output at a time
+  qkv          389.9    21.2 MB
+  attn_proj    204.2     7.1 MB
+  fc           469.0    28.3 MB
+  mlp_proj     705.4    28.3 MB
+  four blocks 1768.5    90.2 MB     51.0       22%    one input at a time
+
+  3.345 ms a token in f32, 2.454 in q8, so 299 to 408 tokens a second
+  perplexity 27.5910 against pytorch's 27.9514, a drift of -1.289%
+  159 of 183 ids agree, and every disagreement is a near tie
+```
+
+### 5. so we transpose in the quantize loop
+
+matmulT was easier because it does not hold all the output running sums at
+once. it keeps one, in a register, instead of all of them in memory. so we use
+matmulT for all five matmuls, and we convert the matrix to its transpose in the
+quantize loop. the transposed read is slower, but it is paid once at load, so
+it balances out.
+
+```
+the same 49 tensors, read in the order the kernel wants
+
+  kernel        us/token   before     bytes      GB/s   of the roof
+  logits           259.4    244.6    41.0 MB    158.1       68%
+  mlp_proj         247.1    705.4    28.3 MB
+  fc               219.0    469.0    28.3 MB
+  qkv              196.9    389.9    21.2 MB
+  attn_proj         94.0    204.2     7.1 MB
+  four blocks      757.0   1768.5    90.2 MB    119.2       51%
+  all five        1016.4   2013.1   131.2 MB    129.1       55%
+
+  f32              3.345 ms a token    299 tokens a second
+  q8, one input    2.454 ms a token    408
+  q8, transposed   1.293 ms a token    773    so 2.59x over f32
+
+  quantizing costs 178 ms warm, 899 ms cold, and is paid once
+  perplexity 27.4639 against pytorch's 27.9514, a drift of -1.744%
+  matmuls are now 1016 of 1264 us, so the other fifth is everything else
+```
