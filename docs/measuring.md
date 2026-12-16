@@ -1,0 +1,198 @@
+# every command, and what it measures
+
+Reference for the engine's flags and the scripts in `ref/`. Each entry says what
+the command does, what it prints, and how to read the output.
+
+## before anything
+
+```zsh
+# the weights, once. every script defaults to this path
+python3 -c "from huggingface_hub import hf_hub_download as d; print(d('openai-community/gpt2','model.safetensors'))"
+export PIX_WEIGHTS=$HOME/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e/model.safetensors
+
+# the python answer key
+cd ref && python3 -m venv .venv && ./.venv/bin/pip install torch transformers safetensors huggingface_hub
+
+# the engine. ALWAYS pass the optimize flag: the default is Debug and 31x slower
+cd engine && zig build -Doptimize=ReleaseFast
+zig build test --summary all
+```
+
+Every script accepts `PIX_WEIGHTS` and most accept `PIX_THREADS` (default 12).
+
+## running the engine
+
+```
+engine <model.safetensors> [options] <token id> [token id ...]
+```
+
+Token ids, not text, because the BPE tokenizer is not written yet. `ref/tok.py`
+converts. `1169 3797 3332` is `"the cat sat"`.
+
+### generation
+
+| flag | default | what it does |
+| --- | --- | --- |
+| `--temp F` | `1.0` | sampling temperature. `0` is greedy, and greedy is the only mode PyTorch can be checked against exactly |
+| `--top-k N` | `40` | keep the N most likely, `0` turns it off |
+| `--top-p F` | `0.95` | keep the smallest set of tokens summing to F |
+| `--seed N` | `42` | rng seed, so a sampled run repeats |
+| `--max-new N` | `32` | how many tokens to generate |
+| `--threads N` | `1` | total threads including main. `1` means no pool is created at all |
+
+`--threads` defaults to 1, so an out-of-the-box run is serial and slow. Pass
+`--threads 12` for every number in this document.
+
+### measurement
+
+| flag | what it reports |
+| --- | --- |
+| `--bandwidth` | reads the whole 548 MB mapping and times it, cold then warm, then exits. This is the memory roof every decode number is compared against: 234.1 GB/s at twelve threads |
+| `--flops` | times f32 FMA chains out of L1 and exits. The compute roof: 107.1 GFLOP/s on one thread, 1330.3 at twelve, against a theoretical $4 \times 4 \times 2 \times 4.2 = 134$ GFLOP/s a core |
+| `--q8ops` | the same for the q8 path, i8 load plus convert plus FMA. Reports G weights a second: 220.2 at twelve threads, against the memory roof's 220.3, which is why `sdot` is the next lever |
+| `--prof` | per-kernel timings, enabled after prefill so the table is decode only. Printed at exit, sorted by share |
+| `--quant` | quantizes the five matmul weights to `q8_0` at load, then prints the drift (below) |
+| `--quant-check` | quantizes, then dequantizes every tensor and diffs it against the f32 it came from, then exits. `over = 0` on all 49 means no weight exceeded its error bound |
+| `--score P` | writes every position's logits to P, teacher forced, then exits. This is what `ref/gate.sh` diffs against PyTorch |
+
+### reading the speed line
+
+Every run that decodes at least one token ends with:
+
+```
+speed: 1.352 ms a token ; 739.5 tok/s ; 127 steps, positions 3..129
+```
+
+The clock starts after prefill and stops after the last step, and the steps are
+counted rather than assumed, so this charges decode for decode only: not process
+start, not the 548 MB mmap, not the `q8_0` quantize pass, not the drift check.
+**Prefer this over timing the process.** Seven runs of the same command spread
+under 2%, where a wall-clock slope spreads about 10%.
+
+The position range matters and is printed for that reason. See the table at the
+bottom of this page.
+
+### reading the drift line
+
+`--quant` prints, before generating anything:
+
+```
+quant: 123532032 weights ; 131252784 bytes ; 202.43ms
+drift: 183 tokens ; ppl f32 27.9515 ; q8 27.4639 ; -1.744% ; 1034ms
+```
+
+The engine runs one teacher-forced pass over a fixed 183-token passage down each
+path, same weights and same prompt, computes perplexity both ways in f64, and
+reports the gap. `-1.744%` means the q8 model is slightly *less* perplexed by this
+passage than the f32 model, which is noise in its favour, not an improvement.
+
+These are the same figures `ref/gate.py` reports against PyTorch, which is the
+point: the drift line needs no Python, so it works on a laptop with no venv, and
+it agrees with the rigorous gate to four decimal places.
+
+It costs about one second, two extra forward passes over 183 positions. It is on
+whenever `--quant` is, and it cancels out of any slope measurement because it
+appears identically in both runs.
+
+## the scripts in `ref/`
+
+### correctness
+
+| script | what it checks |
+| --- | --- |
+| `./ref/gate.sh [flags]` | the gate that survives quantization. Teacher-forces `ref/passage.txt` through the engine, dumps the logits, and compares ids, logits and perplexity against PyTorch. Any engine flag is forwarded, so `./ref/gate.sh --quant` is the q8 verdict |
+| `./ref/predict.sh "prompt" ...` | one greedy token per prompt through the engine. Python only tokenizes |
+| `./ref/gen.sh "prompt" [flags]` | a full generation through the engine, greedy by default so the PyTorch check means something. The check is skipped once the run is sampled |
+| `greedy.py` | the answer key for the generation loop. Prints the ids the engine must reproduce exactly. Greedy has no randomness, so this is equality, not tolerance |
+| `trace.py` | the answer key for the forward pass, built from raw tensors with no `nn.Module`. Every printed line is a bisect checkpoint. It cross-checks itself against HuggingFace at the end: if that line says `False`, the answer key is wrong |
+| `matmul_check.py` | the answer key for the matmul, with inputs chosen so every partial sum is an exact integer under $2^{24}$. Compared at **zero** tolerance, not 1e-4 |
+| `peek.py` | what is inside the safetensors file: header length, tensor names, shapes |
+| `tok.py` | the GPT-2 tokenizer, both directions, until pixference has its own BPE |
+
+`gate.py` is the three-layer comparison `gate.sh` calls: where the argmax streams
+first disagree, the max absolute and relative logit difference, and perplexity.
+Perplexity is the one that says whether a change is sane rather than merely close.
+
+### speed
+
+| script | what it measures |
+| --- | --- |
+| `./ref/speed.sh` | the quick check: f32 and `q8_0` side by side, nine runs each, median, off the engine's own clock, then the drift line. `PIX_RUNS` and `PIX_N` override the run count and the token count |
+| `./ref/ablation.sh` | the per-optimisation table. Checks out each commit into a throwaway worktree, builds it ReleaseFast, and times it. Never commits, never touches the working tree. Writes `ref/ablation.md` |
+| `cd ref && python3 -I ablation_svg.py` | redraws `ref/ablation.svg` from the table in `ref/ablation.md`, so the chart cannot drift from the numbers |
+
+`PIX_ONLY=<sha> ./ref/ablation.sh` measures a single step and splices it into the
+existing table. The harness uses the engine's `speed:` line where the commit has
+one and falls back to the slope where it does not.
+
+**Read the spread column in `speed.sh`.** It is the trust indicator: under about
+5% the machine was quiet enough to believe the median, and well above that means
+something else was using the cores and the number should be taken again. A run
+taken while an editor and a browser were busy read 11% on f32 and 24% on `q8_0`,
+against 1.9% and 5.4% on an idle machine.
+
+## how decode speed is measured, and why it is a slope
+
+Timing a whole process and dividing by the token count charges decode for things
+that are not decode: process start, the 548 MB mmap, the `q8_0` quantize pass, and
+prefill. At 128 tokens that overhead is about a third of the run.
+
+So every speed figure here is measured twice and subtracted:
+
+$$\text{tok/s} = \frac{128 - 8}{t_{128} - t_{8}}$$
+
+Everything constant cancels, leaving only the 120 decode steps between them.
+
+```zsh
+# the measurement, by hand
+for n in 8 128; do
+  ./zig-out/bin/engine "$PIX_WEIGHTS" --temp 0 --max-new $n --threads 12 --quant 1169 3797 3332 >/dev/null
+done
+```
+
+The engine's own `speed:` line does this better and needs no subtraction, so the
+slope is only here because `ref/ablation.sh` has to measure old commits that
+predate that line. Where both apply, trust `speed:`.
+
+One trap worth knowing, because it cost an hour: adding the ~1 s drift pass to
+every `--quant` run inflated both halves of the subtraction from about 0.3 s to
+about 1.4 s. The difference it measures stayed at 0.12 s, so its relative error
+blew up, and the same binary read 730, 804 and 966 tok/s on three attempts. A
+slope is only as good as the ratio between the interval and the baseline it is
+subtracted out of.
+
+**The number depends on which positions you measure.** Decode cost grows with
+sequence length, because `scores` and `attn_out` walk the whole KV cache and the
+cache gains a row every step. Measured on one quiet machine, same binary:
+
+| positions | ms a token | tok/s |
+| --- | --- | --- |
+| 3 to 9 | 1.012 | 988 |
+| 10 to 33 | 1.202 | 832 |
+| 34 to 65 | 1.307 | 765 |
+| 66 to 129 | 1.597 | 626 |
+| 130 to 193 | 2.023 | 494 |
+| 194 to 257 | 2.501 | 400 |
+| 258 to 385 | 3.238 | 309 |
+
+Each row is a difference of the engine's own decode clock at two `--max-new`
+values, five runs each, median, so no startup cost is inside them. A least squares
+fit over the midpoints gives
+
+$$t(\text{pos}) = 0.974 + 0.00687 \cdot \text{pos}\ \text{ms}$$
+
+so **0.974 ms** is weight-bound and position-independent, 1027 tok/s, and attention
+adds **6.87 us per cached position**. Quote the pair, or quote a rate with its span.
+
+Per position, attention reads $12 \times 2 \times 768 \times 4 = 73.7$ KB, which at
+234 GB/s should take 0.32 us. At 6.87 us it is **22x off the roof**, which is why the
+KV walk, not `sdot`, is the next thing worth fixing.
+
+## quoting a number
+
+State what it measures. A bare tokens-a-second figure cannot be compared with
+anything. The full form:
+
+> 739.5 tok/s decode, batch 1, greedy, `q8_0` weights with f32 activations, 12
+> threads on an Apple M5 Pro, averaged over positions 3 to 129 of a 3-token prompt,
+> median of nine runs off the engine's own decode clock.
