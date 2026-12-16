@@ -130,6 +130,19 @@ pub fn main(init: std.process.Init) !void {
         mdl.wte.shape[0..2], mdl.wpe.shape[0..2], mdl.d, mdl.conf.n_layer,
     });
 
+    // every matmul weight to q8_0 in one pass, which also pages in all 548 MB
+    if (opt.quant) {
+        const t0 = std.Io.Clock.now(.awake, io);
+        try mdl.quantize(arena);
+        const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+        const slab = mdl.q.?.slab.len;
+        print("quant: {d} weights ; {d} bytes ; {d:.2}ms\n", .{
+            slab / 17 * 16, // 32 quants and one f16 scale is 17 bytes per 16 weights
+            slab,
+            @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6,
+        });
+    }
+
     // token ids off the command line. a tokenizer replaces parseArgs's number
     // reading later and nothing else has to change.
     const prompt_len = opt.n_prompt;
@@ -280,6 +293,7 @@ const Opts = struct {
     prof: bool = false, // per kernel timings, printed at exit
     score: ?[]const u8 = null, // every position's logits to this path, do not generate
     q8ops: bool = false, // time i8 to f32 plus fma, do not generate
+    quant: bool = false, // q8_0 the matmul weights at load, then generate as usual
     threads: usize = 1, // total threads including main, 1 means no pool
 };
 
@@ -294,6 +308,7 @@ fn usage() noreturn {
     print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
     print("  --flops       time f32 fmas out of l1, then exit\n", .{});
     print("  --q8ops       time i8 to f32 plus fma out of l1, then exit\n", .{});
+    print("  --quant       q8_0 the matmul weights at load                 (slower start)\n", .{});
     print("  --prof        per kernel timings, printed at exit\n", .{});
     print("  --score P     every position's logits to P, teacher forced, then exit\n", .{});
     print("  --threads N   total threads including main, 1 is serial  (default 1)\n\n", .{});
@@ -328,6 +343,11 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         }
         if (std.mem.eql(u8, a, "--q8ops")) {
             o.q8ops = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--quant")) {
+            o.quant = true;
             i += 1;
             continue;
         }
@@ -382,7 +402,7 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         if (std.mem.startsWith(u8, args[i], "--")) {
             const valueless = std.mem.eql(u8, args[i], "--bandwidth") or
                 std.mem.eql(u8, args[i], "--prof") or std.mem.eql(u8, args[i], "--flops") or
-                std.mem.eql(u8, args[i], "--q8ops");
+                std.mem.eql(u8, args[i], "--q8ops") or std.mem.eql(u8, args[i], "--quant");
             i += if (valueless) 1 else 2;
             continue;
         }

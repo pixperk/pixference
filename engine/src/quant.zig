@@ -1,3 +1,7 @@
+//! q8_0: 32 weights share one f16 scale, so 34 bytes carry what 128 did.
+//! the scale is the group's largest magnitude over 127, which puts the
+//! loudest weight of every group exactly on 127 and bounds the rest at d/2.
+
 const std = @import("std");
 
 pub const QuantError = error{
@@ -6,31 +10,34 @@ pub const QuantError = error{
     ScalesLenMismatch, // one f16 a group, so scales is src.len / 32 long
 };
 
-pub fn quantizeQ8(src: []const f32, q: []i8, scales: []f16) QuantError!void {
+pub fn quantizeQ8(src: []align(1) const f32, q: []i8, scales: []align(1) f16) QuantError!void {
     if (src.len % 32 != 0) return QuantError.NotGrouped;
     if (q.len != src.len) return QuantError.QuantLenMismatch;
     if (scales.len != src.len / 32) return QuantError.ScalesLenMismatch;
 
     for (0..src.len / 32) |group| {
-        const gp: *const [32]f32 = src[group * 32 ..][0..32];
+        const gp: *align(1) const [32]f32 = src[group * 32 ..][0..32];
         var abmax: f32 = 0;
         for (gp) |weight| abmax = @max(abmax, @abs(weight));
         const one_two_seven: f32 = @floatFromInt(127);
         const d = abmax / one_two_seven;
         const df16: f16 = @floatCast(d);
-        //multiply and dont divide
+        // multiply and dont divide
         const id = if (d != 0) 1 / d else 0;
         scales[group] = df16;
         const quant = q[group * 32 ..][0..32];
         for (0..quant.len) |i| {
             const val = gp[i] * id;
-            //i8 range
+            // i8 range
             const clamped = std.math.clamp(val, -127, 127);
             const n: i8 = @intFromFloat(@round(clamped));
             quant[i] = n;
         }
     }
 }
+
+// q and scales are windows into the model's one slab, never owned here
+pub const Tensor = struct { q: []i8, scales: []align(1) f16, shape: [4]u64 };
 
 // two groups, because a single group passes even when every group writes into
 // the first 32 slots. group 0 carries an outlier, group 1 is quiet, so the

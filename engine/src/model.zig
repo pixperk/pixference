@@ -10,6 +10,8 @@ const config = @import("config.zig");
 const ops = @import("ops.zig");
 const prof = @import("prof.zig");
 const Pool = @import("pool.zig").Pool;
+const quant = @import("quant.zig");
+const QTensor = quant.Tensor;
 
 pub const Block = struct {
     ln_1_w: Tensor,
@@ -44,6 +46,8 @@ pub const Block = struct {
     }
 };
 
+pub const QBlock = struct { attn_w: QTensor, attn_proj_w: QTensor, fc_w: QTensor, mlp_proj_w: QTensor };
+
 fn one(archive: *const safetensors.Archive, layer: u64, suffix: []const u8) !Tensor {
     var buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, "h.{d}.{s}", .{ layer, suffix });
@@ -68,6 +72,7 @@ pub const Model = struct {
     d: u64, // wte.shape[1]
     qkv_cols: u64, // blocks[0].attn_w.shape[1]
     hidden: u64, // blocks[0].fc_w.shape[1]
+    q: ?QModel = null,
 
     pub fn load(gpa: std.mem.Allocator, archive: *const safetensors.Archive, io: std.Io, path: []const u8) !Model {
         const qkv_cols = (try archive.tensor("h.0.attn.c_attn.weight")).shape[1]; // 3d
@@ -91,6 +96,59 @@ pub const Model = struct {
             .qkv_cols = qkv_cols,
             .hidden = hidden,
         };
+    }
+
+    pub fn quantize(self: *Model, gpa: std.mem.Allocator) !void {
+        //wte + the 4 tensors we want to quantize
+        const n_layer = self.conf.n_layer;
+
+        const q_blocks = try gpa.alloc(QBlock, n_layer);
+        self.q = .{ .blocks = q_blocks, .wte = undefined, .slab = undefined };
+
+        const list = try gpa.alloc(Tensor, 1 + n_layer * 4);
+        defer gpa.free(list);
+        const dst = try gpa.alloc(*QTensor, 1 + n_layer * 4);
+        defer gpa.free(dst);
+
+        list[0] = self.wte;
+        dst[0] = &self.q.?.wte;
+        var at: usize = 1;
+        for (0..n_layer) |l| {
+            list[at] = self.blocks[l].attn_w;
+            dst[at] = &self.q.?.blocks[l].attn_w;
+            at += 1;
+            list[at] = self.blocks[l].attn_proj_w;
+            dst[at] = &self.q.?.blocks[l].attn_proj_w;
+            at += 1;
+            list[at] = self.blocks[l].fc_w;
+            dst[at] = &self.q.?.blocks[l].fc_w;
+            at += 1;
+            list[at] = self.blocks[l].mlp_proj_w;
+            dst[at] = &self.q.?.blocks[l].mlp_proj_w;
+            at += 1;
+        }
+        std.debug.assert(at == list.len);
+        var n: u64 = 0;
+        for (list) |tensor| {
+            std.debug.assert(tensor.shape[1] % 32 == 0);
+            n += tensor.shape[1] * tensor.shape[0];
+        }
+        //quant window + scale window(*2 for f16 bytes)
+        const slab = try gpa.alignedAlloc(u8, .@"64", n + n / 32 * 2);
+        self.q.?.slab = slab;
+
+        var qc: u64 = 0;
+        var sc = n;
+        for (0..list.len) |i| {
+            const k = list[i].shape[0] * list[i].shape[1];
+            const qwindow = std.mem.bytesAsSlice(i8, slab[qc..][0..k]);
+            const swindow = std.mem.bytesAsSlice(f16, slab[sc..][0 .. k / 32 * 2]);
+
+            try quant.quantizeQ8(list[i].data, qwindow, swindow);
+            dst[i].* = .{ .q = qwindow, .scales = swindow, .shape = list[i].shape };
+            qc += k;
+            sc += k / 32 * 2;
+        }
     }
 
     pub fn deinit(self: *Model, gpa: std.mem.Allocator) void {
@@ -227,6 +285,8 @@ pub const Model = struct {
         return logits.row(0);
     }
 };
+
+pub const QModel = struct { blocks: []QBlock, wte: QTensor, slab: []align(64) u8 };
 
 // the mutable half: one wave of activations, plus the kv cache. sized by max_T once, then sliced
 pub const State = struct {
