@@ -17,8 +17,12 @@ pub fn main(init: std.process.Init) !void {
 
     const tensor_path = args[1];
     const opt = try parseArgs(arena, args);
+    // a bare tok/s is not comparable with anything, so every run says its terms
     print("seed {d}  temperature {d:.2}  top-k {d}  top-p {d:.2}  max-new {d}  threads {d}\n", .{
         opt.seed, opt.temperature, opt.top_k, opt.top_p, opt.max_new, opt.threads,
+    });
+    print("weights {s}  activations f32  batch 1  decode one token at a time\n", .{
+        if (opt.quant) "q8_0 (32 weights a scale)" else "f32",
     });
 
     // the other roof: f32 fmas with nothing in memory left to wait for
@@ -212,6 +216,11 @@ pub fn main(init: std.process.Init) !void {
     // enabled after prefill, so the table is decode only
     if (opt.prof) engine.prof.enable(io);
 
+    // decode timing, so a rate never depends on process start, the mmap, the
+    // quantize pass or the drift pass. steps are counted, not assumed
+    const dec0 = std.Io.Clock.now(.awake, io);
+    var steps: u64 = 0;
+
     // ids[pos] is at position pos. one token in, one token out, cache grows
     var pos = prompt_len;
     while (pos < max_T) : (pos += 1) {
@@ -220,10 +229,79 @@ pub fn main(init: std.process.Init) !void {
         print("\nnext token -> {d}\n", .{next});
         ids[pos] = next;
         // the guard skips one wasted pass on the last iteration
-        if (pos + 1 < max_T) logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos, pool);
+        if (pos + 1 < max_T) {
+            logits_row = try mdl.forward(&st, ids[pos .. pos + 1], pos, pool);
+            steps += 1;
+        }
     }
 
-    if (opt.prof) engine.prof.report();
+    if (steps > 0) {
+        const d = dec0.durationTo(std.Io.Clock.now(.awake, io));
+        const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
+        print("\nspeed: {d:.3} ms a token ; {d:.1} tok/s ; {d} steps, positions {d}..{d}\n", .{
+            ms / @as(f64, @floatFromInt(steps)),
+            @as(f64, @floatFromInt(steps)) / ms * 1000,
+            steps,
+            prompt_len,
+            prompt_len + steps - 1,
+        });
+    }
+
+    // q8 moves the logits, so say by how much. after generation, not before:
+    // a one second burst of forwards right before the timed loop moves the
+    // clock state and skews the speed line it sits next to
+    // one teacher forced pass over a fixed passage down each path, same
+    // weights, same prompt. ref/gate.py reports this against pytorch
+    if (opt.quant) {
+        const passage = [_]u64{
+            1026, 318, 257, 3872, 26208, 10810, 11, 326, 257, 2060, 582, 287,
+            7797, 286, 257, 922, 15807, 11, 1276, 307, 287, 765, 286, 257,
+            3656, 13, 2102, 1310, 1900, 262, 7666, 393, 5009, 286, 884, 257,
+            582, 743, 307, 319, 465, 717, 8218, 257, 19495, 11, 428, 3872,
+            318, 523, 880, 5969, 287, 262, 9017, 286, 262, 7346, 4172, 11,
+            326, 339, 318, 3177, 355, 262, 43133, 3119, 286, 617, 530, 393,
+            584, 286, 511, 14850, 13, 2011, 13674, 1770, 13, 14025, 316, 11,
+            531, 465, 10846, 284, 683, 530, 1110, 11, 423, 345, 2982, 326,
+            11692, 3245, 3250, 318, 1309, 379, 938, 30, 1770, 13, 14025, 316,
+            8712, 326, 339, 550, 407, 13, 887, 340, 318, 11, 4504, 673,
+            26, 329, 9074, 13, 5882, 468, 655, 587, 994, 11, 290, 673,
+            1297, 502, 477, 546, 340, 13, 1770, 13, 14025, 316, 925, 645,
+            3280, 13, 2141, 407, 345, 765, 284, 760, 508, 468, 2077, 340,
+            30, 16896, 465, 3656, 33440, 306, 13, 921, 765, 284, 1560, 502,
+            11, 290, 314, 423, 645, 19630, 284, 4854, 340, 13, 770, 373,
+            17023, 1576, 13,
+        };
+        const t0 = std.Io.Clock.now(.awake, io);
+        const saved = mdl.q;
+        var ppl: [2]f64 = undefined;
+        for (0..2) |path| {
+            mdl.q = if (path == 0) null else saved; // 0 is the f32 answer key
+            var ds = try engine.model.State.init(arena, &mdl, passage.len);
+            defer ds.deinit(arena);
+            var sum: f64 = 0;
+            for (0..passage.len - 1) |t| {
+                const row = try mdl.forward(&ds, passage[t .. t + 1], t, pool);
+                // log softmax at the token that actually came next, in f64
+                var mx: f32 = -std.math.inf(f32);
+                for (row.data) |v| mx = @max(mx, v);
+                var den: f64 = 0;
+                for (row.data) |v| den += @exp(@as(f64, v - mx));
+                sum += @as(f64, row.data[passage[t + 1]] - mx) - @log(den);
+            }
+            ppl[path] = @exp(-sum / @as(f64, @floatFromInt(passage.len - 1)));
+        }
+        mdl.q = saved;
+        const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+        print("drift: {d} tokens ; ppl f32 {d:.4} ; q8 {d:.4} ; {d:.3}% ; {d:.0}ms\n", .{
+            passage.len,
+            ppl[0],
+            ppl[1],
+            (ppl[1] - ppl[0]) / ppl[0] * 100,
+            @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6,
+        });
+    }
+
+    if (opt.prof) engine.prof.report(opt.threads, opt.quant, prompt_len);
 }
 const Tensor = engine.tensors.Tensor;
 

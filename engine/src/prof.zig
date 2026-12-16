@@ -65,7 +65,7 @@ fn slowestFirst(_: void, a: Row, b: Row) bool {
 }
 
 // one table, sorted, plus the share of the total so the eye goes to the top
-pub fn report() void {
+pub fn report(threads: usize, q8: bool, start: u64) void {
     const print = std.debug.print;
     var rows: [n_stage]Row = undefined;
     var total: u64 = 0;
@@ -76,6 +76,14 @@ pub fn report() void {
     std.mem.sortUnstable(Row, &rows, {}, slowestFirst);
 
     const total_ms = @as(f64, @floatFromInt(total)) / 1e6;
+    // logits runs once a forward pass, so its hit count is the decode steps
+    const steps = hits[@intFromEnum(Stage.logits)];
+    print("\n  decode only, batch 1, {s} weights, f32 activations, {d} threads\n", .{
+        if (q8) "q8_0" else "f32", threads,
+    });
+    if (steps > 0) print("  {d} steps, positions {d}..{d}, {d:.3} ms a token in kernels\n", .{
+        steps, start, start + steps - 1, total_ms / @as(f64, @floatFromInt(steps)),
+    });
     print("\n  stage                   ms      share     calls     us/call\n", .{});
     for (rows) |r| {
         if (r.hits == 0) continue;
