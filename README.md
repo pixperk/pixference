@@ -6,7 +6,7 @@ Target to start with is GPT-2 small: 124,439,808 parameters, f32, 12 blocks, 768
 
 ## status
 
-GPT-2 runs end to end and generates at 229 tokens a second on twelve threads. Eleven hand written kernels, no dependencies, and 32 greedy tokens that match PyTorch's token for token.
+GPT-2 runs end to end and generates at 773 tokens a second on twelve threads with `q8_0` weights, 299 in f32. Twelve hand written kernels, no dependencies, and a correctness gate that compares ids, logits and perplexity against PyTorch on the same weights.
 
 ```
 safetensors loader   mmap, header parse, 160 tensors, layout validated
@@ -19,7 +19,9 @@ sampling             temperature, top-k, top-p. greedy is the tau = 0 limit
 kv cache             prefill then decode. 20x at 128 tokens, more as it grows
 simd                 @Vector(4, f32) accumulators in matmulT. 73 of 80 GB/s
 threads              a spinning pool. matmulT splits columns, matmul splits k
-profiler             --prof, per kernel nanoseconds. --bandwidth, the roof
+quantization         q8_0 at load, 494 MB of weights becomes 131 MB. 773 tok/s
+correctness gate     ids, logits and perplexity vs pytorch, survives quantizing
+profiler             --prof per kernel, --bandwidth and --flops for both roofs
 tokenizer            none yet. ids go in on the command line
 ```
 
@@ -40,7 +42,7 @@ cd engine
 zig build -Doptimize=ReleaseFast
 # --threads defaults to 1. the 229 tok/s on this page is --threads 12
 ./zig-out/bin/engine $PIX_WEIGHTS --threads 12 1169 3797 3332
-zig build test     # 125 tests
+zig build test     # 130 tests
 zig build bench    # always ReleaseFast
 ```
 
@@ -66,7 +68,15 @@ zig build -Doptimize=ReleaseFast
   --top-p F     keep the smallest set summing to F    (default 0.95)
   --seed N      rng seed, so a run can be repeated    (default 42)
   --max-new N   how many tokens to generate           (default 32)
+  --threads N   total threads including main           (default 1)
+  --quant       q8_0 the matmul weights at load        (slower start)
 ```
+
+Six more flags exist for measuring rather than generating: `--bandwidth` and
+`--flops` time the two roofs, `--q8ops` times the quantized inner loop,
+`--quant-check` diffs the quantized weights against the f32 they came from,
+`--score` dumps every position's logits for the gate, and `--prof` reports per
+kernel nanoseconds.
 
 The same prompt at three settings, 32 tokens each, seed 42:
 
@@ -152,14 +162,19 @@ to PyTorch at every stage.
 | + `matmul` across 12 threads, j-split | `7.78` | `128.5` | `27.1%` |
 | + `matmul` across 12 threads, k-split | `4.58` | `218.2` | `46.1%` |
 | + `gelu` through a hand written `exp` | `4.36` | `229.4` | `48.4%` |
+| + `q8_0` weights, one input at a time | `2.454` | `408` | `22.9%` |
+| + the same weights stored transposed | `1.293` | `773` | `43.4%` |
 | **one core, 81 GB/s** | `6.11` | `164` | roof for the first four |
 | **three threads, 187 GB/s** | `2.65` | `378` | roof for row five |
-| **twelve threads, 234 GB/s** | `2.11` | `473` | roof for the last three |
+| **twelve threads, 234 GB/s** | `2.11` | `473` | roof for rows six to eight |
+| **twelve threads, q8_0, 234 GB/s** | `0.561` | `1783` | roof for the last two |
 
-The three bold rows are not measurements of pixference. They are how fast this
-machine reads 495 MB out of RAM, which is what one decode step has to do whatever
-the code looks like. Everything above is measured against whichever of them it
-was running on.
+The four bold rows are not measurements of pixference. They are how fast this
+machine reads the weights out of RAM, which is what one decode step has to do
+whatever the code looks like. Everything above is measured against whichever of
+them it was running on. The last one is the same bandwidth against 131 MB
+instead of 495, which is the only line on this page that moves the roof rather
+than approaching it.
 
 ### the roof
 
@@ -184,38 +199,47 @@ every commit out into its own worktree and timing the binary directly
 
 | step | commit | 1 thread | 3 threads | 12 threads | best | gain |
 | --- | --- | --- | --- | --- | --- | --- |
-| kv cache, one scalar accumulator | `34f9ae8` | `44.6` | na | na | **44.6** | baseline |
-| `matmulT`: 4 x `@Vector(4, f32)` | `3d1cce9` | `103.8` | na | na | **103.8** | **2.33x** |
-| thread pool, `matmulT` by column | `cbf050d` | `101.2` | `111.3` | `99.5` | **111.3** | **1.07x** |
-| `matmul` split by `j` | `3690406` | `100.2` | `115.2` | `127.9` | **127.9** | **1.15x** |
-| `matmul` split by `k` at decode | `4d62836` | `104.0` | na | `227.8` | **227.8** | **1.78x** |
-| `gelu` as `x*sigmoid`, `@exp` | `2420a76` | `105.0` | na | `225.3` | **225.3** | **0.99x** |
-| `expVec`, hand written `exp` | `d204478` | `104.8` | na | `238.5` | **238.5** | **1.06x** |
+| kv cache, one scalar accumulator | `34f9ae8` | `46.2` | na | na | **46.2** | baseline |
+| `matmulT`: 4 x `@Vector(4, f32)` | `3d1cce9` | `108.1` | na | na | **108.1** | **2.34x** |
+| thread pool, `matmulT` by column | `cbf050d` | `107.8` | `111.3` | `104.1` | **111.3** | **1.03x** |
+| `matmul` split by `j` | `3690406` | `106.4` | `115.2` | `132.7` | **132.7** | **1.19x** |
+| `matmul` split by `k` at decode | `4d62836` | `106.2` | na | `235.0` | **235.0** | **1.77x** |
+| `gelu` as `x*sigmoid`, `@exp` | `2420a76` | `106.8` | na | `235.0` | **235.0** | **1.00x** |
+| `expVec`, hand written `exp` | `d204478` | `109.2` | na | `255.8` | **255.8** | **1.09x** |
+| `q8_0` weights, one input at a time | `42226d7` | `115.2` | na | `298.8` | **298.8** | **1.17x** |
 
-`5.35x` over the day 5 baseline. Every build generates the same tokens as the
+`6.47x` over the day 5 baseline. Every f32 build generates the same tokens as the
 current one, which match PyTorch. The `na` cells are commits where `--threads`
-did not exist yet, not measurements of zero. The last row reads `238.5` against
-the `229.4` in the headline table because the whole sweep ran in one quiet
-window; the rows are comparable with each other, not with runs taken hours apart.
+did not exist yet, not measurements of zero. The numbers differ from the headline
+table because the whole sweep ran in one quiet window; the rows are comparable
+with each other, not with runs taken hours apart.
+
+The last row is measured the same way as the others, 128 tokens of wall clock,
+which for a `--quant` build **includes the one-time 178 ms quantize pass**. At
+128 tokens that is 36% of the run, so `298.8` understates the steady-state decode
+rate of `408` by a lot. The rows stay internally comparable; that one is not
+comparable with a longer run.
 
 Four things that table says and the narrative below does not:
 
-**The `@Vector` accumulators bought more than everything else combined**, `2.33x`,
+**The `@Vector` accumulators bought more than everything else combined**, `2.34x`,
 and they are the only change that works on a single thread.
 
-**The thread pool, on its own, was a regression at twelve threads**: `99.5`
-against `101.2` on one. It only earned anything at three, and it did not pay for
+**The thread pool, on its own, was a regression at twelve threads**: `104.1`
+against `107.8` on one. It only earned anything at three, and it did not pay for
 itself until `matmul` was split too, because eleven workers spinning on `isb` tax
 every kernel that is not threaded.
 
-**The sigmoid rewrite bought nothing end to end**, `0.99x`. It was a real `1.45x`
+**The sigmoid rewrite bought nothing end to end**, `1.00x`. It was a real `1.45x`
 on the kernel, `28.60` to `19.68` us, but `gelu` was 6% of a token, so 45% of 6%
 vanished into run-to-run spread. `expVec` is the same shape: `13.8x` on the
 kernel, `1.06x` on the clock.
 
-**Read the 1-thread column downward**: `44.6`, `103.8`, `101.2`, `100.2`, `104.0`,
-`105.0`, `104.8`. It is flat after step 2. Four of the six changes do nothing at
-all on one core, and the entire climb from `104` to `229` is threads.
+**Read the 1-thread column downward**: `46.2`, `108.1`, `107.8`, `106.4`, `106.2`,
+`106.8`, `109.2`, `115.2`. It is flat after step 2. Five of the seven changes do
+almost nothing on one core, and the entire climb from `109` to `256` is threads.
+Quantizing is the only one of them that moves the single-thread number at all,
+`109.2` to `115.2`, because it is the only one that reads fewer bytes.
 
 **The KV cache**, `460.5` to `21.3` ms. Without it, step `t` recomputes the whole
 prefix: `O(n^2)` total and `O(n)` per token. The surprise was where the win
@@ -257,25 +281,48 @@ which is free because it is the float's own exponent field, and a fraction on
 be that `@exp` in a `zig build` binary resolves to compiler_rt's `expf`, about
 4x slower than the one `zig build-exe` binds.
 
+### quantization
+
+`q8_0` stores 32 weights as 32 `int8` plus one `f16` scale, 34 bytes where f32
+used 128, so `3.765x` and not `4x`. The scale is the group's largest magnitude
+over 127, which puts the loudest weight of every group exactly on `127` and
+bounds every other one at half a step. Per 32 rather than per tensor because one
+outlier otherwise sets the scale for everything: measured on `h.0.mlp.c_fc.weight`,
+one scale for the whole tensor gives a mean absolute error of `0.009035` against
+a typical weight of `0.0788`, and one scale per 32 gives `0.000689`, 13x better
+for free.
+
+The four matmul weights per block plus `wte` are quantized, 49 tensors and
+123,532,032 weights, into one 131,252,784 byte slab. Every bias, both LayerNorms
+per block, `wpe` and `ln_f` stay f32: together they are under 1 MB, and a
+LayerNorm gain multiplies every element of a row, so an error there propagates
+where a matmul weight's error is one term in a 768 long sum.
+
+The whole thing cost `1.744%` of perplexity, `27.4639` against PyTorch's
+`27.9514` on a fixed 183-token passage.
+
 ### what is left
 
-The four `matmul` calls plus `logits` are now **84.8% of decode** and everything
-else together is 15%. `logits` is finished at `226` of `234` GB/s. The other four
-run at 113 to 166 GB/s, so there is about `1.5x` left in them, and the two
-candidates are chunk stealing, to stop the barrier waiting on whichever slice
-landed on an efficiency core, and a loop order that does not stream the weights
-once per output row at prefill.
+Matmuls are now `1016` of `1264` us a token, and **a fifth of decode is
+everything else**: `scores` at `88` us, `attn_out` at `57`, softmax at `24`,
+GELU at `16`, the LayerNorms and biases and the embedding making up the rest.
+None of it was ever worth looking at before.
 
-The only non-matmul lines above 2% are `scores` at `6.30%` and `attn_out` at
-`4.53%`, both of which walk the KV cache and so grow with position. The largest single piece of that is prefill, which still
-uses the j-split: the k-split's scratch is `n x M x N` floats, 147 KB when `M` is
-1 and 151 MB at a 1024-token prompt. Prefill keeps the slow split because the
-fast one needs too much memory, not because it prefers it. The fix is to k-split
-a block of rows at a time so the scratch stays bounded.
+`logits` is now the single largest line at `259` us, a fifth of every token, for
+one 41 MB read at 68% of roof. It is already one-output-at-a-time and already
+split twelve ways, so it is near its floor unless the weights get smaller than
+eight bits.
 
-After that, int8: the only change that moves the roof rather than approaching
-it. `q8_0` is 34 bytes per 32 weights, so `3.76x` not `4x`, and it takes a decode
-token from 495 MB to 131.6 MB.
+The four block matmuls sit at 51% of roof where the same kernel reached 72% when
+it was only doing `logits`, which points at per-call overhead: at `N = 768` each
+of twelve threads gets 64 rows, and the pool dispatch is no longer free next to
+that. `attn_proj` moves 7.1 MB at 76 GB/s while `qkv` moves 21.2 MB at 108, same
+kernel and 1.4x apart, which is the first thing to put under `otool`.
+
+Prefill still uses the j-split and still f32, because the k-split's scratch is
+`n x M x N` floats, 147 KB when `M` is 1 and 151 MB at a 1024-token prompt. It
+keeps the slow split because the fast one needs too much memory, not because it
+prefers it.
 
 ## decisions
 
@@ -354,12 +401,59 @@ same distribution as dividing every survivor by it, in one multiply instead of
 
 **`a.shape[0] == 1 and pl.n > 1`, two clauses for two different reasons.** The first keeps prefill off the k-split, which is the 151 MB memory guard. The second keeps `--threads 1` off it, which is purely to avoid allocating a one-slab scratch and copying it into `dst` for no reason; the k-split at `n = 1` is correct, just pointless.
 
+**Quantize at load, not into a file format.** One pass over the mapping into a
+heap slab, behind `--quant`, so both paths live in one binary and the f32
+weights stay reachable for free: they are mmap views costing 7 KB of `Tensor`
+structs. That is what lets one process compare the two kernels over the same
+bytes, with the same allocator and the same pool, so every difference in the
+output is the kernel. A `.q8` file would have been faster to start and would
+have made that comparison a second binary.
+
+**Quants and scales in two regions, not ggml's interleaved block.** ggml's
+`block_q8_0` is `{ f16 d; i8 qs[32]; }`, 34 contiguous bytes, which puts the
+scale in the same cache line as the weights it governs but starts every block at
+a byte offset of `34g`. Every `@Vector` load would then be misaligned forever.
+Two regions instead: 123.5 MB of quants, then 7.7 MB of scales. Because every
+`N` is a multiple of 32, each tensor's quants start 32-byte aligned for free.
+ggml ships fifteen formats and one generic `vec_dot`; this ships one.
+
+**One slab, allocated centrally, with the slices as the offsets.** 49 tensors
+mean 98 windows, and not one of them can be freed, because `free` needs the
+slice `alloc` returned rather than a piece of its middle. So `QModel` holds the
+slab and `deinit` is one call. Resolving the offsets once into the slices
+themselves also means the kernel never recomputes an index, and a source and its
+destination are written on the same line of `quantize`, where a mismatch is
+visible rather than inferred.
+
+**The block weights are stored transposed.** A quantized matmul that walks the
+output axis innermost keeps `N` running sums live at once, and `N` is 768 or
+3072 against 32 vector registers, so they live in memory and every four weights
+pays a load and a store. In f32 that hid inside the wait for 494 MB of weights.
+At 131 MB there is no wait left to hide it in, and the same kernel fell from 63%
+of roof to 22%. Transposing at load puts the summed axis contiguous, so every
+matmul uses the one-output-at-a-time kernel that `logits` already used: `408` to
+`773` tok/s, for one slower pass over the mapping at startup, 178 ms warm.
+
+**Only the five matmul weights, and only at decode.** Prefill keeps the f32
+j-split, because `M > 1` makes the k-split's scratch unbounded and because one
+pass over the prompt is not where the time goes. So the guard is `n_q == 1`, not
+`self.q != null`, and there is one quantized kernel rather than four.
+
+**`32/32 identical` had to be replaced before the first weight was quantized.**
+Greedy ids matching PyTorch exactly was the check that caught every bug of the
+first week, and q8 breaks it on purpose. The replacement is three layers: ids
+agreeing for as long as the distributions do, then max absolute and relative
+difference over every logit at every position, then perplexity on a fixed
+passage. Only the third one answers "is this still a good model", and it is the
+only one that would catch a kernel that produces plausible numbers.
+
 ## layout
 
 ```
 engine/src/safetensors.zig   the container format: header lengths, dtypes, byte ranges
 engine/src/tensors.zig       shape, strides, views, contiguity
-engine/src/ops.zig           the eleven kernels, grouped by what their shape means
+engine/src/quant.zig         q8_0: the block format and the quantizer
+engine/src/ops.zig           the twelve kernels, grouped by what their shape means
 engine/src/pool.zig          the worker pool: gen, done, and the barrier
 engine/src/prof.zig          --prof, per kernel nanoseconds
 engine/src/config.zig        config.json next to the weights: heads, layers, eps
@@ -381,6 +475,9 @@ matmul_check.py   matmuls with integer inputs, so the comparison needs no tolera
 trace.py          a from-scratch GPT-2 forward pass, every intermediate printed
 greedy.py         the generation answer key: greedy ids, one prompt or a REPL
 tok.py            encode and decode, until pixference has its own BPE
+gate.py           ids, logits and perplexity vs pytorch, the check that survives q8
+gate.sh           tokenize the passage, run the engine, run gate.py
+passage.txt       183 tokens of public domain prose, fixed, so ppl is comparable
 gen.sh            one prompt through the engine, checked against pytorch
 predict.sh        tokenize, run the engine, decode the prediction
 speed.sh          greedy decode at three lengths, PIX_THREADS picks the count
@@ -434,10 +531,12 @@ Three regions: an 8-byte little-endian length, a JSON header of that length, the
 
 ## what comes next
 
-int8, the only change on the list that moves the roof instead of approaching it.
-At 47.7% of a 473 tok/s ceiling, the remaining 2.1x in f32 is worth less than the
-3.76x of making the bytes smaller. A BPE tokenizer, so a prompt can be typed
-rather than spelled out in integers. Then a Llama shaped model, then serving,
-then speculative decoding.
+The fifth of decode that is not matmul, which quantizing made visible by taking
+the matmuls from 84.8% of a token down to 80% of a much shorter one. A BPE
+tokenizer, so a prompt can be typed rather than spelled out in integers. Then a
+Llama shaped model, then serving, then speculative decoding.
+
+`q8_0` was the change that moved the roof rather than approaching it, and it is
+done: 495 MB a token became 131, and 229 tok/s became 773.
 
 One piece at a time, each checked against Python before moving on.
