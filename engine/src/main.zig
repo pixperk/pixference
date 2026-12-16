@@ -49,6 +49,37 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // the q8 inner loop's own roof, in weights a second, to compare with the
+    // 220 g weights/s that 234 gb/s buys at 1.0625 bytes a weight
+    if (opt.q8ops) {
+        const pool: ?*engine.pool.Pool = if (opt.threads > 1)
+            try engine.pool.Pool.init(arena, opt.threads)
+        else
+            null;
+        defer if (pool) |p| p.deinit();
+
+        const src = try arena.alloc(i8, 4096);
+        for (src, 0..) |*q, k| q.* = @intCast(@as(i32, @intCast(k % 251)) - 125);
+
+        var c = Q8Ctx{
+            .iters = 20_000_000,
+            .src = src,
+            .sink = try arena.alloc(f32, opt.threads),
+        };
+        const t0 = std.Io.Clock.now(.awake, io);
+        if (pool) |p| p.run(.{ .func = q8opsJob, .ctx = &c }) else q8opsJob(&c, 0, 1);
+        const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+
+        const ms = @as(f64, @floatFromInt(d.toNanoseconds())) / 1e6;
+        const w = @as(f64, @floatFromInt(c.iters * CHAINS * LANES * opt.threads));
+        var sink: f32 = 0;
+        for (c.sink) |x| sink += x;
+        print("q8ops: {d} threads ; {d:.2}ms ; {d:.1} G weights/s ; {d:.1} per thread ; sink = {d}\n", .{
+            opt.threads, ms, w / (ms * 1e6), w / (ms * 1e6) / @as(f64, @floatFromInt(opt.threads)), sink,
+        });
+        return;
+    }
+
     // mmap, not read: the 548 MB is paged in on demand and every tensor below
     // is a view into it. hence align(1) and const all the way down
     var archive = engine.safetensors.open(arena, io, tensor_path) catch |err| {
@@ -175,6 +206,45 @@ const FlopsCtx = struct {
     sink: []f32, // one slot a thread, so the chains cannot be dropped as dead
 };
 
+const Q8Ctx = struct {
+    iters: usize,
+    src: []const i8, // 4 kb, so every load is l1 and none is the weight stream
+    sink: []f32,
+};
+
+fn q8opsJob(ctx: *anyopaque, id: usize, n: usize) void {
+    _ = n;
+    const c: *Q8Ctx = @ptrCast(@alignCast(ctx));
+    c.sink[id] = q8Chain(c.src, c.iters);
+}
+
+// what the q8 inner loop costs per weight: a byte load, i8 to f32, one fma.
+// the per-32 scalar temp*d is left out, it is under 1% of the work
+fn q8Chain(src: []const i8, iters: usize) f32 {
+    const V = @Vector(LANES, f32);
+    const Q = @Vector(LANES, i8);
+    const st: V = @splat(0.00193944); // one real temp*d, so nothing folds
+
+    var acc: [CHAINS]V = undefined;
+    inline for (0..CHAINS) |j| acc[j] = @splat(@as(f32, @floatFromInt(j)));
+
+    const stride = CHAINS * LANES;
+    const mask = 2048 - 1; // a mask, not a modulo, so no udiv lands in the loop
+    for (0..iters) |i| {
+        // a moving base, or llvm hoists the load and converts once
+        const base = (i * stride) & mask;
+        inline for (0..CHAINS) |j| {
+            const q: Q = src[base + j * LANES ..][0..LANES].*;
+            const f: V = @floatFromInt(q);
+            acc[j] = @mulAdd(V, st, f, acc[j]);
+        }
+    }
+
+    var total: V = @splat(0);
+    inline for (0..CHAINS) |j| total += acc[j];
+    return @reduce(.Add, total);
+}
+
 fn flopsJob(ctx: *anyopaque, id: usize, n: usize) void {
     _ = n;
     const c: *FlopsCtx = @ptrCast(@alignCast(ctx));
@@ -209,6 +279,7 @@ const Opts = struct {
     flops: bool = false, // measure the f32 fma roof, do not generate
     prof: bool = false, // per kernel timings, printed at exit
     score: ?[]const u8 = null, // every position's logits to this path, do not generate
+    q8ops: bool = false, // time i8 to f32 plus fma, do not generate
     threads: usize = 1, // total threads including main, 1 means no pool
 };
 
@@ -222,6 +293,7 @@ fn usage() noreturn {
     print("  --max-new N   how many tokens to generate           (default 32)\n", .{});
     print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
     print("  --flops       time f32 fmas out of l1, then exit\n", .{});
+    print("  --q8ops       time i8 to f32 plus fma out of l1, then exit\n", .{});
     print("  --prof        per kernel timings, printed at exit\n", .{});
     print("  --score P     every position's logits to P, teacher forced, then exit\n", .{});
     print("  --threads N   total threads including main, 1 is serial  (default 1)\n\n", .{});
@@ -251,6 +323,11 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         }
         if (std.mem.eql(u8, a, "--flops")) {
             o.flops = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--q8ops")) {
+            o.q8ops = true;
             i += 1;
             continue;
         }
@@ -285,7 +362,7 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         i += 2;
     }
 
-    if (o.n_prompt == 0 and !o.bandwidth and !o.flops) {
+    if (o.n_prompt == 0 and !o.bandwidth and !o.flops and !o.q8ops) {
         print("no token ids given\n\n", .{});
         usage();
     }
@@ -304,7 +381,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
     while (i < args.len) {
         if (std.mem.startsWith(u8, args[i], "--")) {
             const valueless = std.mem.eql(u8, args[i], "--bandwidth") or
-                std.mem.eql(u8, args[i], "--prof") or std.mem.eql(u8, args[i], "--flops");
+                std.mem.eql(u8, args[i], "--prof") or std.mem.eql(u8, args[i], "--flops") or
+                std.mem.eql(u8, args[i], "--q8ops");
             i += if (valueless) 1 else 2;
             continue;
         }
