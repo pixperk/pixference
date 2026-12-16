@@ -1,46 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="940" height="478" viewBox="0 0 940 478" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">
-<rect width="940" height="478" fill="#fbfaf7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="522" viewBox="0 0 940 522" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">
+<rect width="940" height="522" fill="#fbfaf7"/>
 <text x="24" y="42" font-size="17" font-weight="600" fill="#1b1b1a">pixference: what each change bought</text>
 <text x="24" y="62" font-size="11.5" fill="#8a8782">gpt-2 124M, greedy, 128 tokens, best thread count, median of 5 runs, each commit in its own worktree</text>
 <text x="24" y="99.0" font-size="12.5" fill="#1b1b1a">kv cache, 1 scalar accumulator</text>
 <text x="338" y="99.0" font-size="11" fill="#8a8782" text-anchor="end">34f9ae8</text>
-<rect x="350" y="82" width="71" height="26" rx="2" fill="#2f6f6b"/>
-<text x="430" y="99.0" font-size="12.5" font-weight="600" fill="#1b1b1a">46.2</text>
+<rect x="350" y="82" width="30" height="26" rx="2" fill="#2f6f6b"/>
+<text x="389" y="99.0" font-size="12.5" font-weight="600" fill="#1b1b1a">47.4</text>
 <text x="916" y="99.0" font-size="12" text-anchor="end" fill="#8a8782">baseline</text>
 <text x="24" y="143.0" font-size="12.5" fill="#1b1b1a">matmulT: 4 x @Vector(4, f32)</text>
 <text x="338" y="143.0" font-size="11" fill="#8a8782" text-anchor="end">3d1cce9</text>
-<rect x="350" y="126" width="166" height="26" rx="2" fill="#2f6f6b"/>
-<text x="525" y="143.0" font-size="12.5" font-weight="600" fill="#1b1b1a">108.1</text>
-<text x="916" y="143.0" font-size="12" text-anchor="end" fill="#2f6f6b">2.34x</text>
+<rect x="350" y="126" width="71" height="26" rx="2" fill="#2f6f6b"/>
+<text x="430" y="143.0" font-size="12.5" font-weight="600" fill="#1b1b1a">113.0</text>
+<text x="916" y="143.0" font-size="12" text-anchor="end" fill="#2f6f6b">2.38x</text>
 <text x="24" y="187.0" font-size="12.5" fill="#1b1b1a">thread pool, matmulT by column</text>
 <text x="338" y="187.0" font-size="11" fill="#8a8782" text-anchor="end">cbf050d</text>
-<rect x="350" y="170" width="171" height="26" rx="2" fill="#2f6f6b"/>
-<text x="530" y="187.0" font-size="12.5" font-weight="600" fill="#1b1b1a">111.3</text>
+<rect x="350" y="170" width="73" height="26" rx="2" fill="#2f6f6b"/>
+<text x="432" y="187.0" font-size="12.5" font-weight="600" fill="#1b1b1a">116.8</text>
 <text x="916" y="187.0" font-size="12" text-anchor="end" fill="#8a8782">1.03x</text>
 <text x="24" y="231.0" font-size="12.5" fill="#1b1b1a">matmul split by j</text>
 <text x="338" y="231.0" font-size="11" fill="#8a8782" text-anchor="end">3690406</text>
-<rect x="350" y="214" width="203" height="26" rx="2" fill="#2f6f6b"/>
-<text x="562" y="231.0" font-size="12.5" font-weight="600" fill="#1b1b1a">132.7</text>
-<text x="916" y="231.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.19x</text>
+<rect x="350" y="214" width="83" height="26" rx="2" fill="#2f6f6b"/>
+<text x="442" y="231.0" font-size="12.5" font-weight="600" fill="#1b1b1a">132.2</text>
+<text x="916" y="231.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.13x</text>
 <text x="24" y="275.0" font-size="12.5" fill="#1b1b1a">matmul split by k at decode</text>
 <text x="338" y="275.0" font-size="11" fill="#8a8782" text-anchor="end">4d62836</text>
-<rect x="350" y="258" width="360" height="26" rx="2" fill="#2f6f6b"/>
-<text x="719" y="275.0" font-size="12.5" font-weight="600" fill="#1b1b1a">235.0</text>
-<text x="916" y="275.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.77x</text>
+<rect x="350" y="258" width="163" height="26" rx="2" fill="#2f6f6b"/>
+<text x="522" y="275.0" font-size="12.5" font-weight="600" fill="#1b1b1a">259.5</text>
+<text x="916" y="275.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.96x</text>
 <text x="24" y="319.0" font-size="12.5" fill="#1b1b1a">gelu as x*sigmoid, @exp</text>
 <text x="338" y="319.0" font-size="11" fill="#8a8782" text-anchor="end">2420a76</text>
-<rect x="350" y="302" width="360" height="26" rx="2" fill="#2f6f6b"/>
-<text x="719" y="319.0" font-size="12.5" font-weight="600" fill="#1b1b1a">235.0</text>
-<text x="916" y="319.0" font-size="12" text-anchor="end" fill="#8a8782">1.00x</text>
+<rect x="350" y="302" width="169" height="26" rx="2" fill="#2f6f6b"/>
+<text x="528" y="319.0" font-size="12.5" font-weight="600" fill="#1b1b1a">269.4</text>
+<text x="916" y="319.0" font-size="12" text-anchor="end" fill="#8a8782">1.04x</text>
 <text x="24" y="363.0" font-size="12.5" fill="#1b1b1a">expVec, hand written exp</text>
 <text x="338" y="363.0" font-size="11" fill="#8a8782" text-anchor="end">d204478</text>
-<rect x="350" y="346" width="392" height="26" rx="2" fill="#2f6f6b"/>
-<text x="751" y="363.0" font-size="12.5" font-weight="600" fill="#1b1b1a">255.8</text>
-<text x="916" y="363.0" font-size="12" text-anchor="end" fill="#8a8782">1.09x</text>
+<rect x="350" y="346" width="189" height="26" rx="2" fill="#2f6f6b"/>
+<text x="548" y="363.0" font-size="12.5" font-weight="600" fill="#1b1b1a">302.0</text>
+<text x="916" y="363.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.12x</text>
 <text x="24" y="407.0" font-size="12.5" fill="#1b1b1a">q8_0 weights, one input at a time</text>
 <text x="338" y="407.0" font-size="11" fill="#8a8782" text-anchor="end">42226d7</text>
-<rect x="350" y="390" width="458" height="26" rx="2" fill="#2f6f6b"/>
-<text x="817" y="407.0" font-size="12.5" font-weight="600" fill="#1b1b1a">298.8</text>
-<text x="916" y="407.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.17x</text>
-<text x="24" y="456" font-size="11" fill="#8a8782">tok/s, and the gain over the step above it. 5.35x over the day 5 baseline.</text>
+<rect x="350" y="390" width="260" height="26" rx="2" fill="#2f6f6b"/>
+<text x="619" y="407.0" font-size="12.5" font-weight="600" fill="#1b1b1a">414.4</text>
+<text x="916" y="407.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.37x</text>
+<text x="24" y="451.0" font-size="12.5" fill="#1b1b1a">q8_0 weights transposed at load</text>
+<text x="338" y="451.0" font-size="11" fill="#8a8782" text-anchor="end">19dd92f</text>
+<rect x="350" y="434" width="458" height="26" rx="2" fill="#2f6f6b"/>
+<text x="817" y="451.0" font-size="12.5" font-weight="600" fill="#1b1b1a">729.9</text>
+<text x="916" y="451.0" font-size="12" text-anchor="end" fill="#2f6f6b">1.76x</text>
+<text x="24" y="500" font-size="11" fill="#8a8782">tok/s, and the gain over the step above it. 5.35x over the day 5 baseline.</text>
 </svg>

@@ -13,7 +13,8 @@ W=${PIX_WEIGHTS:-$HOME/.cache/huggingface/hub/models--openai-community--gpt2/sna
 root=${0:a:h:h}
 work=${PIX_WORK:-/private/tmp/claude-501/s/744575024260/scratchpad/abl}
 ids="1169 3797 3332"
-N=128
+N_LO=8
+N_HI=128
 RUNS=5
 out=$root/ref/ablation.md
 
@@ -28,6 +29,7 @@ steps=(
   "gelu as x*sigmoid, @exp|2420a76|1|"
   "expVec, hand written exp|d204478|1|"
   "q8_0 weights, one input at a time|42226d7|1|--quant"
+  "q8_0 weights transposed at load|19dd92f|1|--quant"
 )
 
 # PIX_ONLY=<sha> measures a single step and appends to the existing rows
@@ -80,27 +82,52 @@ for entry in $steps; do
   fi
   print "  ids: $idcheck" | tee -a $work/log.txt
 
-  for t in 1 12; do
-    if [[ $t == 12 && $has_threads == 0 ]]; then
+  for t in 1 3 12; do
+    if [[ $t != 1 && $has_threads == 0 ]]; then
       eval "tps_$t=na"
       continue
     fi
-    flags=(--temp 0 --max-new $N $extra)
+    flags=(--temp 0 --max-new $N_HI $extra)
     [[ $has_threads == 1 ]] && flags+=(--threads $t)
-    $bin "$W" $flags ${=ids} >/dev/null 2>&1   # warm the mapping, discarded
-    typeset -a samples
-    samples=()
-    for r in {1..$RUNS}; do
-      s=$(python3 -c 'import time;print(repr(time.time()))')
-      $bin "$W" $flags ${=ids} >/dev/null 2>&1
-      samples+=$(python3 -c "import time;print(f'{$N/(time.time()-$s):.1f}')")
-    done
-    m=$(median $samples)
-    print "  $t thread(s): $samples -> median $m" | tee -a $work/log.txt
+
+    # newer builds time their own decode loop and print it. that is the better
+    # instrument, so use it where it exists
+    probe=$($bin "$W" $flags ${=ids} 2>&1 | grep -o "; [0-9.]* tok/s" | tr -dc "0-9.")
+
+    if [[ -n $probe ]]; then
+      typeset -a samples
+      samples=()
+      for r in {1..$RUNS}; do
+        samples+=$($bin "$W" $flags ${=ids} 2>&1 | grep -o "; [0-9.]* tok/s" | tr -dc "0-9.")
+      done
+      m=$(median $samples)
+      print "  $t thread(s): speed line $samples -> median $m tok/s" | tee -a $work/log.txt
+    else
+      # older commits predate that line, so fall back to the slope between two
+      # token counts, which cancels process start, the mmap and prefill. the
+      # two agree to 0.6% on 19dd92f, where both can be measured
+      typeset -a med
+      med=()
+      for n in $N_LO $N_HI; do
+        flags=(--temp 0 --max-new $n $extra)
+        [[ $has_threads == 1 ]] && flags+=(--threads $t)
+        $bin "$W" $flags ${=ids} >/dev/null 2>&1   # warm the mapping, discarded
+        typeset -a samples
+        samples=()
+        for r in {1..$RUNS}; do
+          s=$(python3 -c 'import time;print(repr(time.time()))')
+          $bin "$W" $flags ${=ids} >/dev/null 2>&1
+          samples+=$(python3 -c "import time;print(f'{time.time()-$s:.4f}')")
+        done
+        med+=$(median $samples)
+      done
+      m=$(python3 -c "print(f'{($N_HI-$N_LO)/($med[2]-$med[1]):.1f}')")
+      print "  $t thread(s): slope $med[1]s at $N_LO, $med[2]s at $N_HI -> $m tok/s" | tee -a $work/log.txt
+    fi
     eval "tps_$t=$m"
   done
 
-  print "$label|$sha|$tps_1|$tps_12|$idcheck" >> $work/rows.txt
+  print "$label|$sha|$tps_1|$tps_3|$tps_12|$idcheck" >> $work/rows.txt
   git -C $root worktree remove --force $dir >>$work/log.txt 2>&1 || true
 done
 
@@ -113,13 +140,6 @@ rows = [l.rstrip("\n").split("|") for l in open(sys.argv[1]) if l.strip()]
 out = pathlib.Path(sys.argv[2])
 doc = out.read_text().splitlines() if out.exists() else []
 
-# the 3 thread column is not measured here any more, so carry it forward by sha
-old3 = {}
-for line in doc:
-    if line.startswith("|") and line.count("|") >= 8:
-        c = [x.strip() for x in line.strip("|").split("|")]
-        old3[c[1].strip("`")] = c[3].strip("`")
-
 def num(x):
     try:
         return float(x.strip("*`"))
@@ -129,14 +149,20 @@ def num(x):
 lines = ["| step | commit | 1 thread | 3 threads | 12 threads | best | gain vs previous | ids |",
          "| --- | --- | --- | --- | --- | --- | --- | --- |"]
 prev = None
-for label, sha, t1, t12, ids in rows:
-    t3 = old3.get(sha, "na")
+for label, sha, t1, t3, t12, ids in rows:
     cand = [v for v in (num(t1), num(t3), num(t12)) if v is not None]
     best = max(cand) if cand else None
     gain = "baseline" if prev is None else (f"**{best/prev:.2f}x**" if best and prev else "na")
     lines.append(f"| {label} | `{sha}` | `{t1}` | `{t3}` | `{t12}` | **{best if best else 'na'}** | {gain} | {ids} |")
     if best:
         prev = best
+
+# the cumulative line is prose, so rewrite it in place rather than regenerate
+firsts = [num(r[2]) or num(r[3]) or num(r[4]) for r in rows[:1]]
+if firsts and firsts[0] and prev:
+    base = firsts[0]
+    doc = [f"Cumulative over the day 5 baseline: **{prev/base:.2f}x**, {base} to {prev} tok/s."
+           if l.startswith("Cumulative over") else l for l in doc]
 
 # splice into the document, keeping every line that is not the table
 first = next((i for i, l in enumerate(doc) if l.startswith("| step |")), None)

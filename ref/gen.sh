@@ -23,10 +23,12 @@ done
 
 ids=$(cd $root/ref && ./.venv/bin/python -I tok.py encode "$prompt" 2>/dev/null)
 
-start=$(python3 -c 'import time; print(time.time())')
-got=$(cd $root/engine && ./zig-out/bin/engine "$W" $flags ${=ids} 2>&1 \
-        | grep -o "next token -> [0-9]*" | awk '{print $4}' | tr '\n' ' ')
-secs=$(python3 -c "import time; print(f'{time.time()-$start:.2f}')")
+out=$(cd $root/engine && ./zig-out/bin/engine "$W" $flags ${=ids} 2>&1)
+got=$(echo $out | grep -o "next token -> [0-9]*" | awk '{print $4}' | tr '\n' ' ')
+# the engine times its own decode loop, so no wall clock here. quoted, and
+# anchored, because the quant line also contains the word "weights"
+speed=$(echo "$out" | grep "^speed: " | sed 's/^speed: //')
+terms=$(echo "$out" | grep "^weights ")
 
 got=$(echo $got | tr -s ' ' | sed 's/ *$//')
 n=$(echo $got | wc -w | tr -d ' ')
@@ -57,4 +59,7 @@ fi
 
 printf "  %s\n" "$text" | tr -s '\n' | fold -s -w 72 | sed '2,$s/^/  /'
 echo
-printf "  %s new tokens in %ss, releasefast, single core, no blas, kv cache\n\n" "$n" "$secs"
+printf "  %s new tokens, releasefast, no blas, kv cache\n" "$n"
+[[ -n $terms ]] && printf "  %s\n" "$terms"
+[[ -n $speed ]] && printf "  %s\n" "$speed"
+echo
