@@ -3,6 +3,7 @@
 //! matrix       the shape is the operation. rank 2 only
 //! row          the last dimension is the axis, the rest are independent rows
 //! elementwise  the shape is irrelevant, walk data flat
+//! quantized    b is q8_0, 32 weights a scale. decode only, M is 1
 
 const std = @import("std");
 const tensors = @import("tensors.zig");
@@ -11,6 +12,8 @@ const TensorError = tensors.TensorError;
 const V = @Vector(4, f32);
 const U = @Vector(4, u32);
 const Pool = @import("pool.zig").Pool;
+const quant = @import("quant.zig");
+const Q = @Vector(4, i8);
 
 // -------------------------------------------------------------------------
 // embedding
@@ -215,6 +218,141 @@ pub fn matmulT(a: Tensor, b: Tensor, dst: []f32) TensorError!Tensor { // a @ b^T
     if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
 
     matmulTSlice(a, b, dst, 0, 1);
+
+    return Tensor.init(dst, &.{ a.shape[0], b.shape[0] });
+}
+
+// -------------------------------------------------------------------------
+// quantized matrix: b is q8_0, so the kernel pays a convert per weight and
+// reads 1.0625 bytes instead of 4. two access patterns, two kernels
+// -------------------------------------------------------------------------
+
+const qcontext = struct {
+    a: Tensor,
+    b: quant.Tensor,
+    dst: []f32,
+};
+
+// Job.func's signature exactly: cast back, then sum this worker's slice of k
+fn matmulQ8KJob(ctx: *anyopaque, id: usize, n: usize) void {
+    const c: *qcontext = @ptrCast(@alignCast(ctx));
+    matmulQ8KSlice(c.a, c.b, c.dst, id, n);
+}
+
+// j is the contiguous axis here, so temp * d is hoisted once per 32 columns
+fn matmulQ8KSlice(a: Tensor, b: quant.Tensor, partial: []f32, thread_id: usize, n: usize) void {
+    const M = a.shape[0];
+    const N = b.shape[1];
+    const K = a.shape[1];
+    const gpr = N / 32;
+
+    const k0 = thread_id * K / n;
+    const k1 = (thread_id + 1) * K / n;
+    const mine = partial[thread_id * M * N ..][0 .. M * N];
+
+    @memset(mine, 0);
+    for (0..M) |i| {
+        for (k0..k1) |k| {
+            const temp = a.data[i * K + k];
+            for (0..gpr) |g| {
+                const sd: V = @splat(temp * @as(f32, @floatCast(b.scales[k * gpr + g])));
+                inline for (0..8) |c| {
+                    const o = g * 32 + c * 4;
+                    const qv: Q = b.q[k * N + o ..][0..4].*;
+                    const fv: V = @floatFromInt(qv);
+                    const acc: V = mine[i * N + o ..][0..4].*;
+                    mine[i * N + o ..][0..4].* = @mulAdd(V, sd, fv, acc);
+                }
+            }
+        }
+    }
+}
+
+// C(M,N) = A(M,K) @ B(K,N), B quantized. decode only: M is 1 and the k-split pays
+pub fn matmulQ8Pool(a: Tensor, b: quant.Tensor, dst: []f32, pool: ?*Pool) (TensorError || std.mem.Allocator.Error)!Tensor {
+    if (a.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous()) return TensorError.NotContiguous;
+    if (a.shape[1] != b.shape[0]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[1]) return TensorError.ShapeMismatch;
+
+    const N = b.shape[1];
+
+    if (pool) |pl| {
+        if (a.shape[0] == 1 and pl.n > 1) {
+            const partial = try pl.scratchFor(pl.n * N);
+            // a stack local, safe only because run blocks until every worker reports
+            var c = qcontext{ .a = a, .b = b, .dst = partial };
+            pl.run(.{ .func = matmulQ8KJob, .ctx = &c });
+            // f32 addition is not associative, so this answer depends on pl.n
+            @memcpy(dst[0..N], partial[0..N]);
+            for (1..pl.n) |w| {
+                for (dst[0..N], partial[w * N ..][0..N]) |*d, s| d.* += s;
+            }
+        } else {
+            matmulQ8KSlice(a, b, dst, 0, 1);
+        }
+    } else {
+        matmulQ8KSlice(a, b, dst, 0, 1);
+    }
+
+    return tensors.Tensor.init(dst, &.{ a.shape[0], N });
+}
+
+// Job.func's signature exactly: cast back, then run this worker's rows of b
+fn matmulQ8TJob(ctx: *anyopaque, id: usize, n: usize) void {
+    const c: *qcontext = @ptrCast(@alignCast(ctx));
+    matmulQ8TSlice(c.a, c.b, c.dst, id, n);
+}
+
+// k is contiguous in both, so every output is a dot product and the 32
+// products are summed before the scale touches them once
+fn matmulQ8TSlice(a: Tensor, b: quant.Tensor, dst: []f32, thread_id: usize, n: usize) void {
+    const M = a.shape[0];
+    const N = b.shape[0];
+    const K = a.shape[1];
+    const gpr = K / 32;
+
+    for (0..M) |i| {
+        const a_off = i * K;
+        const j0 = thread_id * N / n;
+        const j1 = (thread_id + 1) * N / n;
+        for (j0..j1) |j| {
+            const b_off = j * K;
+            const g_off = j * gpr;
+            var total: V = @splat(0);
+            for (0..gpr) |g| {
+                var acc: [4]V = @splat(@splat(0));
+                inline for (0..8) |c| {
+                    const o = g * 32 + c * 4;
+                    const av = @as(*align(1) const V, @ptrCast(a.data.ptr + a_off + o)).*;
+                    const qv: Q = b.q[b_off + o ..][0..4].*;
+                    const fv: V = @floatFromInt(qv);
+                    acc[c & 3] = @mulAdd(V, av, fv, acc[c & 3]);
+                }
+                const d: V = @splat(@as(f32, @floatCast(b.scales[g_off + g])));
+                var s: V = @splat(0);
+                for (acc) |x| s += x;
+                total = @mulAdd(V, s, d, total);
+            }
+            dst[i * N + j] = @reduce(.Add, total);
+        }
+    }
+}
+
+// C(M,N) = A(M,K) @ B(N,K)^T, B quantized. split by j, so no partials
+pub fn matmulQ8TPool(a: Tensor, b: quant.Tensor, dst: []f32, pool: ?*Pool) TensorError!Tensor {
+    if (a.rank != 2) return TensorError.NotAMatrix;
+    if (!a.isContiguous()) return TensorError.NotContiguous;
+    if (a.shape[1] != b.shape[1]) return TensorError.InnerDimensionMismatch;
+    if (dst.len != a.shape[0] * b.shape[0]) return TensorError.ShapeMismatch;
+
+    if (pool) |pl| {
+        // a stack local, safe only because run blocks until every worker reports
+        var c = qcontext{ .a = a, .b = b, .dst = dst };
+        pl.run(.{ .func = matmulQ8TJob, .ctx = &c });
+    } else {
+        matmulQ8TSlice(a, b, dst, 0, 1);
+    }
 
     return Tensor.init(dst, &.{ a.shape[0], b.shape[0] });
 }
@@ -1977,4 +2115,43 @@ test "addInto: guards" {
     // to the wrong slots, silently.
     const tr = try src.transpose();
     try std.testing.expectError(TensorError.NotContiguous, addInto(tr, &acc));
+}
+
+test "q8 kernels agree with f32 on the dequantized weights" {
+    const ta = std.testing;
+    const K = 64;
+    const N = 32;
+
+    var ab: [K]f32 = undefined;
+    for (&ab, 0..) |*p, i| p.* = @as(f32, @floatFromInt(i % 7)) * 0.3 - 1.0;
+    const a = try Tensor.init(&ab, &.{ 1, K });
+
+    var bb: [K * N]f32 = undefined;
+    for (&bb, 0..) |*p, i| p.* = @as(f32, @floatFromInt(i % 23)) * 0.05 - 0.4;
+    bb[100] = 3.7; // an outlier, so one group gets a wide scale
+
+    var qs: [K * N]i8 = undefined;
+    var sc: [K * N / 32]f16 = undefined;
+    try quant.quantizeQ8(&bb, &qs, &sc);
+    const qb = quant.Tensor{ .q = &qs, .scales = &sc, .shape = .{ K, N, 1, 1 } };
+
+    // the answer key: the same weights, dequantized, through the f32 kernels
+    var deq: [K * N]f32 = undefined;
+    for (&deq, 0..) |*p, i| p.* = @as(f32, @floatFromInt(qs[i])) * @as(f32, @floatCast(sc[i / 32]));
+    const bd = try Tensor.init(&deq, &.{ K, N });
+
+    var want: [N]f32 = undefined;
+    var got: [N]f32 = undefined;
+    _ = try matmul(a, bd, &want);
+    _ = try matmulQ8Pool(a, qb, &got, null);
+    for (want, got) |w, g| try ta.expectApproxEqAbs(w, g, 1e-4);
+
+    // the transposed form reads the same bytes with b as (N, K)
+    const qbt = quant.Tensor{ .q = &qs, .scales = &sc, .shape = .{ N, K, 1, 1 } };
+    const bdt = try Tensor.init(&deq, &.{ N, K });
+    var wantT: [N]f32 = undefined;
+    var gotT: [N]f32 = undefined;
+    _ = try matmulT(a, bdt, &wantT);
+    _ = try matmulQ8TPool(a, qbt, &gotT, null);
+    for (wantT, gotT) |w, g| try ta.expectApproxEqAbs(w, g, 1e-4);
 }

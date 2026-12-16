@@ -179,6 +179,9 @@ pub const Model = struct {
         const x = try ops.embed(self.wte, self.wpe, ids, pos, x_buf);
         lap.mark(.embed);
 
+        // decode only: the k-split needs M == 1, so prefill keeps the f32 path
+        const qm: ?QModel = if (n_q == 1) self.q else null;
+
         // identical shapes, own weights. x_buf is all that crosses a block
         for (0..self.conf.n_layer) |l| {
             // stage 1: ln_1. eps comes from the caller
@@ -192,7 +195,10 @@ pub const Model = struct {
             const c_attn_w = self.blocks[l].attn_w;
             const c_attn_b = self.blocks[l].attn_b;
 
-            _ = try ops.matmulPool(x_ln, c_attn_w, qkv_buf, pool);
+            if (qm) |m|
+                _ = try ops.matmulQ8Pool(x_ln, m.blocks[l].attn_w, qkv_buf, pool)
+            else
+                _ = try ops.matmulPool(x_ln, c_attn_w, qkv_buf, pool);
             lap.mark(.qkv);
             _ = try ops.addBias(c_attn_b, qkv_buf);
             lap.mark(.qkv_bias);
@@ -229,7 +235,10 @@ pub const Model = struct {
             // stage 9: attn.c_proj. where one head reaches another head's columns
             const c_proj_w = self.blocks[l].attn_proj_w;
             const c_proj_b = self.blocks[l].attn_proj_b;
-            const atten_proj = try ops.matmulPool(attent_out, c_proj_w, atten_proj_buf, pool);
+            const atten_proj = if (qm) |m|
+                try ops.matmulQ8Pool(attent_out, m.blocks[l].attn_proj_w, atten_proj_buf, pool)
+            else
+                try ops.matmulPool(attent_out, c_proj_w, atten_proj_buf, pool);
             lap.mark(.attn_proj);
             _ = try ops.addBias(c_proj_b, atten_proj_buf);
             lap.mark(.attn_proj_bias);
@@ -247,7 +256,10 @@ pub const Model = struct {
             // stage 12: c_fc widens d to 4d
             const c_fc_w = self.blocks[l].fc_w;
             const c_fc_b = self.blocks[l].fc_b;
-            const x_fc = try ops.matmulPool(x_ln2, c_fc_w, fc_buf, pool);
+            const x_fc = if (qm) |m|
+                try ops.matmulQ8Pool(x_ln2, m.blocks[l].fc_w, fc_buf, pool)
+            else
+                try ops.matmulPool(x_ln2, c_fc_w, fc_buf, pool);
             lap.mark(.fc);
             _ = try ops.addBias(c_fc_b, fc_buf);
             lap.mark(.fc_bias);
@@ -259,7 +271,10 @@ pub const Model = struct {
             // stage 14: c_proj narrows 4d back to d
             const mlp_proj_w = self.blocks[l].mlp_proj_w;
             const mlp_proj_b = self.blocks[l].mlp_proj_b;
-            const x_mlp = try ops.matmulPool(x_gelu, mlp_proj_w, mlp_proj_buf, pool);
+            const x_mlp = if (qm) |m|
+                try ops.matmulQ8Pool(x_gelu, m.blocks[l].mlp_proj_w, mlp_proj_buf, pool)
+            else
+                try ops.matmulPool(x_gelu, mlp_proj_w, mlp_proj_buf, pool);
             lap.mark(.mlp_proj);
             _ = try ops.addBias(mlp_proj_b, mlp_proj_buf);
             lap.mark(.mlp_proj_bias);
@@ -279,7 +294,10 @@ pub const Model = struct {
 
         const logits_buf = st.logits_pool[0..self.wte.shape[0]];
         // stage 17: wte does double duty, there is no lm_head
-        const logits = try ops.matmulTPool(last, self.wte, logits_buf, pool);
+        const logits = if (qm) |m|
+            try ops.matmulQ8TPool(last, m.wte, logits_buf, pool)
+        else
+            try ops.matmulTPool(last, self.wte, logits_buf, pool);
         lap.mark(.logits);
         // row 0 because there is only one row, now and forever
         return logits.row(0);
