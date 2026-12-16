@@ -583,8 +583,22 @@ pub fn scores(q: Tensor, k: Tensor, n_heads: u64, dst: []f32) TensorError!Tensor
                 }
                 // k has its own tensor now, so the walk is the same as q's
                 const k_base = t2 * d + h * hd;
-                var sum: f32 = 0;
-                for (0..hd) |i| sum += q.data[q_base + i] * k.data[k_base + i];
+                var acc: [4]V = @splat(@splat(0));
+                var i: usize = 0;
+
+                // both rows walk stride 1, so this is a dot product, no ikj flip
+                while (i + 16 <= hd) : (i += 16) {
+                    inline for (0..4) |g| {
+                        const qv = @as(*align(1) const V, @ptrCast(q.data.ptr + q_base + i + g * 4)).*;
+                        const kv = @as(*align(1) const V, @ptrCast(k.data.ptr + k_base + i + g * 4)).*;
+                        acc[g] += qv * kv;
+                    }
+                }
+                var v: V = @splat(0);
+                for (acc) |x| v += x;
+                var sum = @reduce(.Add, v);
+                while (i < hd) : (i += 1) sum += q.data[q_base + i] * k.data[k_base + i];
+
                 dst[out] = sum * scale;
             }
         }

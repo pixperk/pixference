@@ -253,6 +253,9 @@ pub fn main(init: std.process.Init) !void {
     // one teacher forced pass over a fixed passage down each path, same
     // weights, same prompt. ref/gate.py reports this against pytorch
     if (opt.quant) {
+        // 364 forwards that are not decode, so keep them out of the counters
+        engine.prof.disable();
+        defer if (opt.prof) engine.prof.enable(io);
         const passage = [_]u64{
             1026, 318, 257, 3872, 26208, 10810, 11, 326, 257, 2060, 582, 287,
             7797, 286, 257, 922, 15807, 11, 1276, 307, 287, 765, 286, 257,

@@ -184,9 +184,13 @@ $$t(\text{pos}) = 0.974 + 0.00687 \cdot \text{pos}\ \text{ms}$$
 so **0.974 ms** is weight-bound and position-independent, 1027 tok/s, and attention
 adds **6.87 us per cached position**. Quote the pair, or quote a rate with its span.
 
-Per position, attention reads $12 \times 2 \times 768 \times 4 = 73.7$ KB, which at
-234 GB/s should take 0.32 us. At 6.87 us it is **22x off the roof**, which is why the
-KV walk, not `sdot`, is the next thing worth fixing.
+`--prof` splits that slope three ways. Comparing mean position 14 with mean
+position 194, per position per token: `scores` **3.495 us**, `attn_out`
+**2.588 us**, `softmax` **0.595 us**, which is 6.68 of the 6.87. Each of the
+first two reads $12 \times 768 \times 4 = 36.9$ KB a position, so they run at
+**10.5 and 14.2 GB/s** against a single core roof of **80 GB/s**. Compare a
+serial kernel against 80, not against the twelve-thread 234: vectorising buys
+the way to 80, threading buys the rest.
 
 ## quoting a number
 

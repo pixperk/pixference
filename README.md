@@ -248,10 +248,20 @@ so `0.974` ms is weight-bound and position-independent, `1027` tok/s, and
 attention adds `6.87` us for every position already in the cache. The honest way
 to quote this engine is that pair, or a rate with the span it covers.
 
-`6.87` us a position is also the next thing to fix. Per position, attention reads
-$12 \times 2 \times 768 \times 4 = 73.7$ KB, which at `234` GB/s should take
-`0.32` us. **It is 22x off its roof**, which puts the KV walk ahead of `sdot` as
-the next lever, and past position 142 it is the larger of the two terms.
+`6.87` us a position is also the next thing to fix, and `--prof` says exactly
+where it goes. Comparing mean position 14 with mean position 194, per position
+per token: `scores` `3.495` us, `attn_out` `2.588` us, `softmax` `0.595` us.
+That is `6.68` of the `6.87`, so **attention is 97% of the slope** and nothing
+else in the forward pass depends on position.
+
+Each of `scores` and `attn_out` reads $12 \times 768 \times 4 = 36.9$ KB a
+position, one K row and one V row a block. Bytes over time gives `10.5` GB/s for
+`scores` and `14.2` for `attn_out`, against a **single core** roof of `80` GB/s,
+so they are **7.6x and 5.6x off it**. Both figures matter separately: all three
+kernels are still serial, so vectorising buys the way up to 80 and threading
+buys the way from 80 to 234. `10.5` GB/s is also the exact figure the first row
+of the `matmulT` table reports for one accumulator, so `scores` is still running
+that kernel. Past position 142 attention is the larger of the two terms.
 
 ### the optimisations
 

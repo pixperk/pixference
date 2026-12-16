@@ -40,6 +40,11 @@ pub fn enable(io: std.Io) void {
     the_io = io;
 }
 
+// back to that load and return, for forwards that are not decode
+pub fn disable() void {
+    the_io = null;
+}
+
 pub const Lap = struct {
     last: i96,
 
