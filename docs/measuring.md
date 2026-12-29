@@ -1,5 +1,8 @@
 # every command, and what it measures
 
+Why the engine is shaped this way is in [decisions.md](decisions.md); the
+measured results are in the [README](../README.md#the-numbers).
+
 Reference for the engine's flags and the scripts in `ref/`. Each entry says what
 the command does, what it prints, and how to read the output.
 
@@ -47,7 +50,8 @@ converts. `1169 3797 3332` is `"the cat sat"`.
 
 | flag | what it reports |
 | --- | --- |
-| `--bandwidth` | reads the whole 548 MB mapping and times it, cold then warm, then exits. This is the memory roof every decode number is compared against: 234.1 GB/s at twelve threads |
+| `--bandwidth` | reads the whole 548 MB mapping and adds every float, cold then warm, then exits. **Not threaded**, so this is the one core roof: `86.9` GB/s on the `warm x16` pass. The third line, `warm x1`, runs the same bytes through a single accumulator and gets `8.5` GB/s, which is the serial dependency chain in isolation |
+| `--dispatch` | times one pool fan-out and join with an empty job, 100,000 rounds per thread count, then exits. `0.23` us at four threads, `0.95` at twelve. It steps rather than scales, because `run` waits for the slowest worker and past four threads the pool lands on efficiency cores |
 | `--flops` | times f32 FMA chains out of L1 and exits. The compute roof: 107.1 GFLOP/s on one thread, 1330.3 at twelve, against a theoretical $4 \times 4 \times 2 \times 4.2 = 134$ GFLOP/s a core |
 | `--q8ops` | the same for the q8 path, i8 load plus convert plus FMA. Reports G weights a second: 220.2 at twelve threads, against the memory roof's 220.3, which is why `sdot` is the next lever |
 | `--prof` | per-kernel timings, enabled after prefill so the table is decode only. Printed at exit, sorted by share |
@@ -60,7 +64,7 @@ converts. `1169 3797 3332` is `"the cat sat"`.
 Every run that decodes at least one token ends with:
 
 ```
-speed: 1.352 ms a token ; 739.5 tok/s ; 127 steps, positions 3..129
+speed: 1.334 ms a token ; 749.8 tok/s ; 127 steps, positions 3..129
 ```
 
 The clock starts after prefill and stops after the last step, and the steps are
@@ -110,8 +114,20 @@ appears identically in both runs.
 | `tok.py` | the GPT-2 tokenizer, both directions, until pixference has its own BPE |
 
 `gate.py` is the three-layer comparison `gate.sh` calls: where the argmax streams
-first disagree, the max absolute and relative logit difference, and perplexity.
-Perplexity is the one that says whether a change is sane rather than merely close.
+first disagree, every logit against `|d| <= 1e-3 + 1e-5 * |want|`, and perplexity.
+
+The bound is numpy's two-part form rather than one relative tolerance, because
+`|logit|` spans `0.0004` to `297` on this passage and dividing by it reports a
+`1.5e-4` relative error for a `2.2e-4` slip on a logit of `1.4` that nothing
+would ever sample. `1e-3` comes from the measurement: reordering a 768 term dot
+product moves these logits by at most `5.49e-4`, which is 72 ulp at the median
+magnitude, and the gate prints how much of the budget the tightest element is
+using so the margin is visible before it runs out.
+
+**`--quant` changes which layer decides.** Moving the logits is what quantizing
+is for, so there the bound says nothing and the verdict is perplexity, within 3%
+of PyTorch. `gate.sh` forwards the flag for you, and exits non-zero when the
+verdict is red either way.
 
 ### speed
 
@@ -167,36 +183,44 @@ cache gains a row every step. Measured on one quiet machine, same binary:
 
 | positions | ms a token | tok/s |
 | --- | --- | --- |
-| 3 to 9 | 1.012 | 988 |
-| 10 to 33 | 1.202 | 832 |
-| 34 to 65 | 1.307 | 765 |
-| 66 to 129 | 1.597 | 626 |
-| 130 to 193 | 2.023 | 494 |
-| 194 to 257 | 2.501 | 400 |
-| 258 to 385 | 3.238 | 309 |
+| 3 to 9 | 1.043 | 959 |
+| 10 to 33 | 1.062 | 941 |
+| 34 to 65 | 1.158 | 863 |
+| 66 to 129 | 1.460 | 685 |
+| 130 to 193 | 1.847 | 541 |
+| 194 to 257 | 2.271 | 440 |
+| 258 to 385 | 2.838 | 352 |
 
 Each row is a difference of the engine's own decode clock at two `--max-new`
 values, five runs each, median, so no startup cost is inside them. A least squares
 fit over the midpoints gives
 
-$$t(\text{pos}) = 0.974 + 0.00687 \cdot \text{pos}\ \text{ms}$$
+$$t(\text{pos}) = 0.927 + 0.00588 \cdot \text{pos}\ \text{ms}$$
 
-so **0.974 ms** is weight-bound and position-independent, 1027 tok/s, and attention
-adds **6.87 us per cached position**. Quote the pair, or quote a rate with its span.
+so **0.927 ms** is weight-bound and position-independent, 1079 tok/s, and attention
+adds **5.88 us per cached position**. Quote the pair, or quote a rate with its span.
+The intercept read 0.974 in the previous session and should not have moved, since
+only the position-dependent half changed: read the 5% as drift between sessions.
 
 `--prof` splits that slope three ways. Comparing mean position 14 with mean
 position 194, per position per token: `scores` **3.495 us**, `attn_out`
 **2.588 us**, `softmax` **0.595 us**, which is 6.68 of the 6.87. Each of the
-first two reads $12 \times 768 \times 4 = 36.9$ KB a position, so they run at
-**10.5 and 14.2 GB/s** against a single core roof of **80 GB/s**. Compare a
-serial kernel against 80, not against the twelve-thread 234: vectorising buys
-the way to 80, threading buys the rest.
+first two reads $12 \times 768 \times 4 = 36.9$ KB a position, so `scores` was
+running at **10.5 GB/s**, the exact figure the `matmulT` table reports for one
+accumulator. Vector accumulators took it to **14.7 GB/s** and the slope to
+**5.623 us**. Divide a serial kernel by the one core roof, `86.9` GB/s, not by
+the twelve thread `234`: `scores` and `attn_out` are now both about **6x off**
+it, and all three are still single threaded.
+
+Those three stage figures are from 2026-12-17, before the vector accumulators
+landed, which is why they sum to the old `6.87` slope rather than the `5.88`
+above.
 
 ## quoting a number
 
 State what it measures. A bare tokens-a-second figure cannot be compared with
 anything. The full form:
 
-> 739.5 tok/s decode, batch 1, greedy, `q8_0` weights with f32 activations, 12
+> 749.8 tok/s decode, batch 1, greedy, `q8_0` weights with f32 activations, 12
 > threads on an Apple M5 Pro, averaged over positions 3 to 129 of a 3-token prompt,
 > median of nine runs off the engine's own decode clock.
