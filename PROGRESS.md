@@ -1625,3 +1625,53 @@ scores, per position per token, 12 blocks, mean position 14 against 194
   vector fmas. in the logits matmul K is 768, so it runs 48 times and the
   same cost lands every 192
 ```
+## 2026-12-29
+
+### 8. fused attention: the row becomes the outer loop
+
+fusing is just every operation on one row, then we move on to the next row. and
+then we pass different heads to different workers. that's all the optimization
+we are doing here.
+
+fusing just helps us not dispatch each of these three kernels every time,
+because the thread dispatch will also take time. the major win will come from
+threading across several heads.
+
+```
+before                          after
+for every row: scores           for every row:
+for every row: softmax              scores, softmax, attnOut
+for every row: attnOut              for that one row
+
+  same arithmetic, different order. the outer loop stops being the operation
+  and becomes the row. what that is worth, largest first:
+
+    one pool barrier a block instead of three, 11 us a token instead of 34
+    the mask is a slice length, pos+1, not a compare and an -inf store
+    stage 2 normalises in place, so probs_pool is dead on this path
+    the scores stay in l1 for stages 2 and 3, worth about 0.3% and no more:
+      the table is 9.4 kb a block against a 64 kb l1, so it was already
+      staying there across the three kernels
+
+  and the reason it is safe at all: nothing in attention crosses heads, so
+  12 rows across 12 workers need no reduction
+
+  the split of the two effects, at position 194, one block
+
+    serial                                  90.14 us
+    12 workers, three dispatches            10.36 us      8.7x
+    12 workers, one dispatch                 8.46 us     10.7x
+
+  so threading is 8.7x of it and fusing is the 1.2x on top. expect nearer 6x
+  than 10.7x: 5 performance cores against 10 efficiency ones, and run waits
+  for the slowest worker
+```
+
+**completed:** the gate's logit check rebuilt around |d| <= atol + rtol * |want|
+with atol taken from the measured worst case rather than picked, q8 runs judged
+on perplexity instead, both paths exiting non-zero on failure and all three
+verdicts mutation tested; the tenth ablation row measured on both instruments
+with PIX_SLOPE added to force one; the decode position curve remeasured at
+t(pos) = 0.927 + 0.00588 * pos ms; the one core roof corrected from the twelve
+thread 234 GB/s to the 86.9 GB/s --bandwidth actually prints; and the README cut
+from 658 lines to 256, with every rationale moved to docs/decisions.md.
