@@ -30,6 +30,7 @@ steps=(
   "expVec, hand written exp|d204478|1|"
   "q8_0 weights, one input at a time|42226d7|1|--quant"
   "q8_0 weights transposed at load|19dd92f|1|--quant"
+  "vector accumulators in scores|204962e|1|--quant"
 )
 
 # PIX_ONLY=<sha> measures a single step and appends to the existing rows
@@ -91,8 +92,13 @@ for entry in $steps; do
     [[ $has_threads == 1 ]] && flags+=(--threads $t)
 
     # newer builds time their own decode loop and print it. that is the better
-    # instrument, so use it where it exists
-    probe=$($bin "$W" $flags ${=ids} 2>&1 | grep -o "; [0-9.]* tok/s" | tr -dc "0-9.")
+    # instrument, but only nine of ten commits predate it, so PIX_SLOPE=1 forces
+    # every row onto the one instrument all of them can be measured with
+    if [[ -n $PIX_SLOPE ]]; then
+      probe=""
+    else
+      probe=$($bin "$W" $flags ${=ids} 2>&1 | grep -o "; [0-9.]* tok/s" | tr -dc "0-9.")
+    fi
 
     if [[ -n $probe ]]; then
       typeset -a samples
