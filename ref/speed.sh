@@ -7,7 +7,8 @@
 #
 # the engine prints `speed:` itself, timed around the decode loop only, so none
 # of this charges decode for process start, the 548 MB mmap or the quantize
-# pass. a single run spreads about 5%, hence the median.
+# pass. runs scatter, and about one in twenty is descheduled, hence the median
+# and the interquartile range rather than the full span.
 
 W=${PIX_WEIGHTS:-$HOME/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e/model.safetensors}
 root=${0:a:h:h}
@@ -25,18 +26,22 @@ rate() { # $1 = extra flags; prints one tok/s reading
 }
 
 print -P "\n  %Bpixference%b  gpt-2 124M  decode rate, $RUNS runs, median\n"
-printf "  %-8s %12s %10s %9s\n" "weights" "ms a token" "tok/s" "spread"
+printf "  %-8s %12s %10s %8s %9s\n" "weights" "ms a token" "tok/s" "iqr" "min-max"
 
 typeset -A best
 for label flags in f32 "" q8_0 "--quant"; do
   $bin "$W" --temp 0 --max-new 8 --threads $T ${=flags} ${=ids} >/dev/null 2>&1  # warm, discarded
   s=()
   for r in {1..$RUNS}; do s+=$(rate "$flags"); done
-  read -r ms tps spread <<<"$(python3 -c "
+  # iqr, not min-max: one descheduled run in twenty reads 20% low and says
+  # nothing about the other nineteen. the quartiles are the trust indicator
+  read -r ms tps iqr span <<<"$(python3 -c "
 v = sorted(float(x) for x in '${s}'.split())
-m = v[len(v)//2]
-print(f'{1000/m:.3f} {m:.1f} {(v[-1]-v[0])/m*100:.1f}')")"
-  printf "  %-8s %12s %10s %8s%%\n" "$label" "$ms" "$tps" "$spread"
+n = len(v)
+m = v[n//2]
+q1, q3 = v[n//4], v[(3*n)//4]
+print(f'{1000/m:.3f} {m:.1f} {(q3-q1)/m*100:.1f} {(v[-1]-v[0])/m*100:.1f}')")"
+  printf "  %-8s %12s %10s %7s%% %8s%%\n" "$label" "$ms" "$tps" "$iqr" "$span"
   best[$label]=$tps
 done
 

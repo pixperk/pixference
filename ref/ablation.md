@@ -13,7 +13,7 @@ runs, median.
 The engine now times its own decode loop and prints a `speed:` line, which is the
 better instrument because it never charges decode for process start, the 548 MB
 mmap, the quantize pass or the drift check. The harness uses it wherever it exists,
-which is the last row only. The other nine predate it, so those cells are the slope
+which is the last two rows. The other nine predate it, so those cells are the slope
 
 $$\text{tok/s} = \frac{128 - 8}{t_{128} - t_{8}}$$
 
@@ -40,11 +40,12 @@ carry `q8_0` weights; every other row is f32 throughout.
 | q8_0 weights, one input at a time | `42226d7` | `127.5` | `278.6` | `409.0` | **409.0** | **1.55x** | q8 |
 | q8_0 weights transposed at load | `19dd92f` | `133.5` | `285.4` | `745.8` | **745.8** | **1.82x** | q8 |
 | vector accumulators in scores | `204962e` | `135.9` | `337.0` | `756.1` | **756.1** | **1.01x** | q8 |
+| attention fused, split by head | `4b3467b` | `134.7` | `361.7` | `900.1` | **900.1** | **1.19x** | q8 |
 
-Cumulative over the day 5 baseline: **15.82x**, 47.8 to 756.1 tok/s.
+Cumulative over the day 5 baseline: **18.83x**, 47.8 to 900.1 tok/s.
 
-**The last row is measured on a different instrument, and this table cannot
-resolve it.** `204962e` is the first commit carrying the drift pass, which adds a
+**The last two rows are measured on a different instrument from the nine above
+them.** `204962e` is the first commit carrying the drift pass, which adds a
 full-throttle second to every run, so the slope's two baselines inflate from
 `0.28` s to `3.3` s at one thread while the measured interval stays near `1` s.
 Measured both ways in the same session:
@@ -59,13 +60,19 @@ The error scales with how much of the run the drift pass is, which is the slope
 method's own failure mode: it is only as good as the ratio between the interval
 and the baseline subtracted out of it. The clock figures are in the table.
 
-Taking the honest reading, the slope says `745.8` to `743.5`, which is **1.00x**.
-That is not a null result about the change, it is this instrument being the wrong
-one for it: positions 8 to 128 have a mean of 68, attention is under a third of a
-token there, and a 15% improvement to a third is 4%, under the table's own 3%
-comparability. The change shows up where it is resolvable: the position slope went
-`6.87` to `5.88` us a cached position, confirmed independently by `--prof` stage
-sums and by the whole-token fit. See the
+Taking the honest reading of `204962e`, the slope says `745.8` to `743.5`, which
+is **1.00x**. That is not a null result about the change, it is this instrument
+being the wrong one for it: positions 8 to 128 have a mean of 68, attention is
+under a third of a token there, and a 15% improvement to a third is 4%, under the
+table's own 3% comparability. The change shows up where it is resolvable: the
+position slope went `6.87` to `5.88` us a cached position, confirmed
+independently by `--prof` stage sums and by the whole-token fit.
+
+`4b3467b` has no such problem. Both it and `204962e` are read off the engine's own
+clock, so `756.1` to `900.1` is one instrument comparing two commits: **1.19x**,
+and the only row since the transpose that this table can see at all. The same
+change reads `5.08x` on the attention stage itself, because that stage is a fifth
+of a token at this span and almost all of it at a long one. See the
 [README](../README.md#decode-has-no-single-rate).
 
 Two caveats on comparing cells. The sweep runs the rows in order, so later rows

@@ -9,7 +9,10 @@ import pathlib
 here = pathlib.Path(__file__).parent
 rows = []
 for line in (here / "ablation.md").read_text().splitlines():
-    if not line.startswith("|") or line.startswith("| step") or set(line) <= set("| -"):
+    # the file also carries a three-column instrument table, so take only rows
+    # with the step table's eight cells
+    if (not line.startswith("|") or line.startswith("| step")
+            or set(line) <= set("| -") or line.count("|") != 9):
         continue
     cells = [c.strip() for c in line.strip("|").split("|")]
     step, sha, _t1, _t3, _t12, best, gain = cells[:7]

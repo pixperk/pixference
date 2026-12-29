@@ -31,6 +31,7 @@ steps=(
   "q8_0 weights, one input at a time|42226d7|1|--quant"
   "q8_0 weights transposed at load|19dd92f|1|--quant"
   "vector accumulators in scores|204962e|1|--quant"
+  "attention fused, split by head|4b3467b|1|--quant"
 )
 
 # PIX_ONLY=<sha> measures a single step and appends to the existing rows
