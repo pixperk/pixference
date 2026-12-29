@@ -29,4 +29,8 @@ rm -f $dump
 [[ -s $dump ]] || { print -P "  %F{red}no logits written to $dump%f\n"; exit 1 }
 
 printf "  dump         %s, %s bytes\n" "$dump" "$(stat -f%z $dump)"
-(cd $root/ref && ./.venv/bin/python -I gate.py $dump ${=ids} 2>/dev/null)
+# gate.py judges a quantized run on perplexity instead of on logit closeness,
+# so it has to be told which run this is
+gflags=()
+[[ " ${flags[*]} " == *" --quant "* ]] && gflags+=(--quant)
+(cd $root/ref && ./.venv/bin/python -I gate.py $gflags $dump ${=ids} 2>/dev/null)
