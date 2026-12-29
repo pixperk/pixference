@@ -53,6 +53,33 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // what one fan-out and join costs. three dispatches a block is 36 a token,
+    // a fused attention is 12, so the gap between those columns is the design
+    if (opt.dispatch) {
+        const ROUNDS = 100_000;
+        var c = DispatchCtx{ .sink = try arena.alloc(u64, 32) };
+        print("dispatch: empty job, {d} rounds an entry\n", .{ROUNDS});
+        print("\n  threads   ns a round   us at 36 a token   us at 12 a token\n", .{});
+        var sink: u64 = 0;
+        for ([_]usize{ 1, 2, 3, 4, 6, 8, 12 }) |n| {
+            const p = try engine.pool.Pool.init(arena, n);
+            defer p.deinit();
+            @memset(c.sink, 0);
+            // one warm round, so the first gen bump is outside the clock
+            p.run(.{ .func = dispatchJob, .ctx = &c });
+            const t0 = std.Io.Clock.now(.awake, io);
+            for (0..ROUNDS) |_| p.run(.{ .func = dispatchJob, .ctx = &c });
+            const d = t0.durationTo(std.Io.Clock.now(.awake, io));
+            const ns = @as(f64, @floatFromInt(d.toNanoseconds())) / @as(f64, @floatFromInt(ROUNDS));
+            for (c.sink) |x| sink += x;
+            print("  {d:7}   {d:10.0}   {d:16.1}   {d:16.1}\n", .{ n, ns, ns * 36 / 1000, ns * 12 / 1000 });
+        }
+        // a tight loop keeps every worker hot, so this is the floor, not the cost
+        print("\n  empty job and hot spinning workers, so read it as a lower bound\n", .{});
+        print("  sink = {d}\n\n", .{sink});
+        return;
+    }
+
     // the q8 inner loop's own roof, in weights a second, to compare with the
     // 220 g weights/s that 234 gb/s buys at 1.0625 bytes a weight
     if (opt.q8ops) {
@@ -359,6 +386,17 @@ const FlopsCtx = struct {
     sink: []f32, // one slot a thread, so the chains cannot be dropped as dead
 };
 
+const DispatchCtx = struct {
+    sink: []u64, // one slot a thread, so an empty job is not a dead store
+};
+
+// the smallest job a worker can be given: one write to its own slot
+fn dispatchJob(ctx: *anyopaque, id: usize, n: usize) void {
+    _ = n;
+    const c: *DispatchCtx = @ptrCast(@alignCast(ctx));
+    c.sink[id] += 1;
+}
+
 const Q8Ctx = struct {
     iters: usize,
     src: []const i8, // 4 kb, so every load is l1 and none is the weight stream
@@ -429,6 +467,7 @@ const Opts = struct {
     ids: []u64 = &.{}, // the prompt, then room for max_new more
     n_prompt: usize = 0,
     bandwidth: bool = false, // measure the mapping read speed, do not generate
+    dispatch: bool = false, // time one pool fan-out and join, do not generate
     flops: bool = false, // measure the f32 fma roof, do not generate
     prof: bool = false, // per kernel timings, printed at exit
     score: ?[]const u8 = null, // every position's logits to this path, do not generate
@@ -448,6 +487,7 @@ fn usage() noreturn {
     print("  --max-new N   how many tokens to generate           (default 32)\n", .{});
     print("  --bandwidth   time a read of the whole mapping, then exit\n", .{});
     print("  --flops       time f32 fmas out of l1, then exit\n", .{});
+    print("  --dispatch    time one pool fan-out and join, then exit\n", .{});
     print("  --q8ops       time i8 to f32 plus fma out of l1, then exit\n", .{});
     print("  --quant       q8_0 the matmul weights at load                 (slower start)\n", .{});
     print("  --quant-check q8_0 then diff every tensor against the f32, then exit\n", .{});
@@ -480,6 +520,11 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8) !Opts {
         }
         if (std.mem.eql(u8, a, "--flops")) {
             o.flops = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--dispatch")) {
+            o.dispatch = true;
             i += 1;
             continue;
         }
