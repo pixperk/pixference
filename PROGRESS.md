@@ -1667,11 +1667,32 @@ for every row: attnOut              for that one row
   for the slowest worker
 ```
 
-**completed:** the gate's logit check rebuilt around |d| <= atol + rtol * |want|
-with atol taken from the measured worst case rather than picked, q8 runs judged
-on perplexity instead, both paths exiting non-zero on failure and all three
-verdicts mutation tested; the tenth ablation row measured on both instruments
-with PIX_SLOPE added to force one; the decode position curve remeasured at
-t(pos) = 0.927 + 0.00588 * pos ms; the one core roof corrected from the twelve
-thread 234 GB/s to the 86.9 GB/s --bandwidth actually prints; and the README cut
-from 658 lines to 256, with every rationale moved to docs/decisions.md.
+**completed:** attentionPool and attentionSlice, the three attention stages
+fused into one loop over (head, asker) rows and split across the pool, wired
+behind n_q == 1 with prefill left on the three kernels, plus a .attention prof
+stage; six tests for it, pinned against scores + softmax + attnOut as the oracle
+and checked by mutating the kernel five ways; the gate's logit check rebuilt
+around |d| <= atol + rtol * |want| with atol taken from the measured worst case
+rather than picked, q8 runs judged on perplexity instead, both paths exiting
+non-zero on failure and all three verdicts mutation tested; the one core roof
+corrected from the twelve thread 234 GB/s to the 86.9 GB/s --bandwidth actually
+prints; speed.sh reporting the interquartile range instead of the full span, and
+ablation_svg.py taught to ignore the second table; the tenth and eleventh
+ablation rows measured, PIX_SLOPE added to force one instrument, and the chart
+redrawn at 11 rows; and the README cut from 658 lines to 256 with every
+rationale moved to docs/decisions.md.
+
+  measured: attention 5.623 -> 1.106 us a cached position, 5.08x, and the
+  crossover with the weight bound term from position 158 to 499; the decode
+  curve t(pos) = 1.027 + 0.00206 * pos ms, remeasured after the kernel landed
+  from 0.927 + 0.00588 before it; 749.8 -> 912.0 tok/s at positions 3 to 129,
+  21 runs, iqr 2.5%, taken after ten minutes of idle because forty minutes of
+  continuous measurement had walked the median down to 851; the ablation's own
+  clock reading 756.1 -> 900.1, 1.19x, and 18.83x cumulative over day 5; and
+  twelve threads still winning monotonically, 134.7 / 361.7 / 900.1, against a
+  guess that four or six might beat it on barrier cost.
+
+  the thing we both got wrong: dropping the f64 denominator cost nothing at all.
+  what cost 2x on the gate, max abs 0.000519 to 0.001026, was replacing the
+  divide with one reciprocal and 195 multiplies, which rounds twice where a
+  divide rounds once.
