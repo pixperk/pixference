@@ -269,6 +269,7 @@ fn matmulQ8KSlice(a: Tensor, b: quant.Tensor, partial: []f32, thread_id: usize, 
 }
 
 // C(M,N) = A(M,K) @ B(K,N), B quantized. decode only: M is 1 and the k-split pays
+// legacy: no callers since 19dd92f stored the block weights transposed
 pub fn matmulQ8Pool(a: Tensor, b: quant.Tensor, dst: []f32, pool: ?*Pool) (TensorError || std.mem.Allocator.Error)!Tensor {
     if (a.rank != 2) return TensorError.NotAMatrix;
     if (!a.isContiguous()) return TensorError.NotContiguous;
