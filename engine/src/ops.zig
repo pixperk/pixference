@@ -888,6 +888,59 @@ test "scores: guards" {
     try std.testing.expectError(TensorError.NotContiguous, scores(tr, k, 2, &dst));
 }
 
+test "scores: hd = 64 runs four 16-wide steps and no tail" {
+    // every scores test above has hd of 2 or 4, so the vector loop never fires.
+    // small integers keep every partial sum exact, so lane order cannot hide
+    const d = 128;
+    const n_kv = 3;
+    var qb: [d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    for (&qb, 0..) |*p, i| p.* = @as(f32, @floatFromInt(i % 5)) - 2;
+    for (&kb, 0..) |*p, j| p.* = @as(f32, @floatFromInt(j % 7)) - 3;
+
+    const q = try Tensor.init(&qb, &.{ 1, d });
+    const k = try Tensor.init(&kb, &.{ n_kv, d });
+
+    var dst: [2 * n_kv]f32 = undefined;
+    _ = try scores(q, k, 2, &dst);
+
+    // n_q = 1 masks nothing, so the oracle is six plain dot products
+    const scale: f32 = 1 / @sqrt(@as(f32, 64));
+    for (0..2) |h| {
+        for (0..n_kv) |t2| {
+            var want: f32 = 0;
+            for (0..64) |i| want += qb[h * 64 + i] * kb[t2 * d + h * 64 + i];
+            try std.testing.expectEqual(want * scale, dst[h * n_kv + t2]);
+        }
+    }
+}
+
+test "scores: hd = 20 runs one 16-wide step and a tail of four" {
+    // 20 is not a multiple of 16, so this is the only test where both halves
+    // run. a dropped tail loses the last four products of twenty
+    const d = 80;
+    const n_kv = 2;
+    var qb: [d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    for (&qb, 0..) |*p, i| p.* = @as(f32, @floatFromInt(i % 5)) - 2;
+    for (&kb, 0..) |*p, j| p.* = @as(f32, @floatFromInt(j % 7)) - 3;
+
+    const q = try Tensor.init(&qb, &.{ 1, d });
+    const k = try Tensor.init(&kb, &.{ n_kv, d });
+
+    var dst: [4 * n_kv]f32 = undefined;
+    _ = try scores(q, k, 4, &dst);
+
+    const scale: f32 = 1 / @sqrt(@as(f32, 20));
+    for (0..4) |h| {
+        for (0..n_kv) |t2| {
+            var want: f32 = 0;
+            for (0..20) |i| want += qb[h * 20 + i] * kb[t2 * d + h * 20 + i];
+            try std.testing.expectEqual(want * scale, dst[h * n_kv + t2]);
+        }
+    }
+}
+
 test "attnOut: agrees with torch, and row 1 needs two terms" {
     // v rows are [9,10,11,12], [21,22,23,24], [33,34,35,36]. head 0 takes the
     // first two of each, head 1 the last two. row 0 has a single term and
