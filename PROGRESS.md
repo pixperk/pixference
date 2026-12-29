@@ -1562,9 +1562,12 @@ second. and currently it's 739.5 tokens per second.
   so 0.974 ms is weight bound and position independent, 1027 tok/s, and
   attention adds 6.87 us for every position already in the cache
 
-  that walk reads 12 * 2 * 768 * 4 = 73.7 KB a position, which at 234 GB/s
-  should take 0.32 us, so 6.87 us is 22x off the roof, and it passes the
-  weight bound part at position 142
+  that walk reads 12 * 2 * 768 * 4 = 73.7 KB a position. one core reads at
+  86.9 GB/s (--bandwidth, warm x16), so that should take 0.85 us, and 6.87 us
+  is 8.1x off. it passes the weight bound part at position 142
+
+  this line first said 22x, against 234 GB/s. 234 is the twelve thread figure
+  and these three kernels are serial, so it was the wrong roof to divide by
 ```
 
 **completed:** the drift report (perplexity f32 against q8 on a fixed 183 token
@@ -1573,3 +1576,52 @@ its own decode loop and stating its terms, the --prof caption, the ablation
 harness moved to the slope basis with all three thread counts measured fresh and
 the transpose row added, docs/measuring.md covering every flag and script,
 speed.sh rewritten around the engine's clock, and predict.sh and gen.sh fixed.
+## 2026-12-17
+
+### 7. vector accumulators in scores, and why the win was small
+
+we sped up scores a little by actually employing the vector accumulators,
+because we were computing a dot product of 64 numbers, so the adds were
+happening 64 times in a row. but as this loop was small compared to the matmul,
+which was 768, we had a smaller win, 1.39x and not the 7x we got in the matrix
+multiplication.
+
+this win is small because we have 64 numbers and we have to zero the
+accumulators at the start and fold it back to one number at the end. this cost
+is paid every 4 iterations, but in matrix multiplication we pay it every 48, so
+that's why.
+
+```zig
+// before: one running total, 64 additions each waiting on the one before it
+var sum: f32 = 0;
+for (0..hd) |i| sum += q.data[q_base + i] * k.data[k_base + i];
+
+// after: four independent chains, four deep instead of sixty-four
+var acc: [4]V = @splat(@splat(0));
+var i: usize = 0;
+
+while (i + 16 <= hd) : (i += 16) {
+    inline for (0..4) |g| {
+        const qv = @as(*align(1) const V, @ptrCast(q.data.ptr + q_base + i + g * 4)).*;
+        const kv = @as(*align(1) const V, @ptrCast(k.data.ptr + k_base + i + g * 4)).*;
+        acc[g] += qv * kv;
+    }
+}
+var v: V = @splat(0);
+for (acc) |x| v += x;
+var sum = @reduce(.Add, v);
+while (i < hd) : (i += 1) sum += q.data[q_base + i] * k.data[k_base + i];
+```
+
+```
+scores, per position per token, 12 blocks, mean position 14 against 194
+
+  version                      us a position    GB/s    cycles a dot product
+  one running total                    3.495    10.5                     100
+  4 x @Vector(4, f32)                  2.511    14.7                      72
+
+  the fold is four @splat zeroes, three lane-wise adds and one @reduce.
+  at hd = 64 the 16-wide loop runs 4 times, so that cost lands every 16
+  vector fmas. in the logits matmul K is 768, so it runs 48 times and the
+  same cost lands every 192
+```
