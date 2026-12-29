@@ -103,6 +103,11 @@ pub const Model = struct {
         const n_layer = self.conf.n_layer;
 
         const q_blocks = try gpa.alloc(QBlock, n_layer);
+        // null again on failure, so deinit never reaches the undefined slab below
+        errdefer {
+            gpa.free(q_blocks);
+            self.q = null;
+        }
         self.q = .{ .blocks = q_blocks, .wte = undefined, .slab = undefined };
 
         const list = try gpa.alloc(Tensor, 1 + n_layer * 4);
@@ -135,6 +140,7 @@ pub const Model = struct {
         }
         //quant window + scale window(*2 for f16 bytes)
         const slab = try gpa.alignedAlloc(u8, .@"64", n + n / 32 * 2);
+        errdefer gpa.free(slab);
         self.q.?.slab = slab;
 
         var qc: u64 = 0;
@@ -169,6 +175,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model, gpa: std.mem.Allocator) void {
+        if (self.q) |*qm| qm.deinit(gpa);
         gpa.free(self.blocks);
     }
 
@@ -330,57 +337,71 @@ pub const Model = struct {
     }
 };
 
-pub const QModel = struct { blocks: []QBlock, wte: QTensor, slab: []align(64) u8 };
+pub const QModel = struct {
+    blocks: []QBlock,
+    wte: QTensor,
+    slab: []align(64) u8, // every QTensor above is a window into this, not its own alloc
+
+    pub fn deinit(self: *QModel, gpa: std.mem.Allocator) void {
+        gpa.free(self.slab);
+        gpa.free(self.blocks);
+    }
+};
 
 // the mutable half: one wave of activations, plus the kv cache. sized by max_T once, then sliced
 pub const State = struct {
     max_T: u64, // the cache stride is l * max_T * d, so State has to know it
-    x_pool: []f32,
-    ln_pool: []f32,
-    qkv_pool: []f32,
-    q_pool: []f32, // scratch, only the new rows
-    k_pool: []f32, // the cache: n_layers * max_T * d
-    v_pool: []f32,
-    score_pool: []f32,
-    probs_pool: []f32,
-    attent_out_pool: []f32,
-    atten_proj_pool: []f32,
-    ln_2_pool: []f32,
-    fc_pool: []f32,
-    gelu_pool: []f32,
-    mlp_proj_pool: []f32,
-    ln_f_pool: []f32,
-    logits_pool: []f32,
+    // empty by default, so a State that failed halfway through init is freeable
+    x_pool: []f32 = &.{},
+    ln_pool: []f32 = &.{},
+    qkv_pool: []f32 = &.{},
+    q_pool: []f32 = &.{}, // scratch, only the new rows
+    k_pool: []f32 = &.{}, // the cache: n_layers * max_T * d
+    v_pool: []f32 = &.{},
+    score_pool: []f32 = &.{},
+    probs_pool: []f32 = &.{},
+    attent_out_pool: []f32 = &.{},
+    atten_proj_pool: []f32 = &.{},
+    ln_2_pool: []f32 = &.{},
+    fc_pool: []f32 = &.{},
+    gelu_pool: []f32 = &.{},
+    mlp_proj_pool: []f32 = &.{},
+    ln_f_pool: []f32 = &.{},
+    logits_pool: []f32 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model, max_T: u64) !State {
         const d = m.d;
         const scores = m.conf.n_head * max_T * max_T; // the T^2 one
-        return .{
-            .max_T = max_T,
-            .x_pool = try gpa.alloc(f32, max_T * d),
-            .ln_pool = try gpa.alloc(f32, max_T * d),
-            .qkv_pool = try gpa.alloc(f32, max_T * m.qkv_cols),
-            .q_pool = try gpa.alloc(f32, max_T * d),
-            .k_pool = try gpa.alloc(f32, m.conf.n_layer * max_T * d),
-            .v_pool = try gpa.alloc(f32, m.conf.n_layer * max_T * d),
-            .score_pool = try gpa.alloc(f32, scores),
-            .probs_pool = try gpa.alloc(f32, scores),
-            .attent_out_pool = try gpa.alloc(f32, max_T * d),
-            .atten_proj_pool = try gpa.alloc(f32, max_T * d),
-            .ln_2_pool = try gpa.alloc(f32, max_T * d),
-            .fc_pool = try gpa.alloc(f32, max_T * m.hidden),
-            .gelu_pool = try gpa.alloc(f32, max_T * m.hidden),
-            .mlp_proj_pool = try gpa.alloc(f32, max_T * d),
-            .ln_f_pool = try gpa.alloc(f32, max_T * d),
-            // just the last row, so no max_T in it
-            .logits_pool = try gpa.alloc(f32, m.wte.shape[0]),
-        };
+        var st: State = .{ .max_T = max_T };
+        errdefer st.deinit(gpa);
+        st.x_pool = try gpa.alloc(f32, max_T * d);
+        st.ln_pool = try gpa.alloc(f32, max_T * d);
+        st.qkv_pool = try gpa.alloc(f32, max_T * m.qkv_cols);
+        st.q_pool = try gpa.alloc(f32, max_T * d);
+        st.k_pool = try gpa.alloc(f32, m.conf.n_layer * max_T * d);
+        st.v_pool = try gpa.alloc(f32, m.conf.n_layer * max_T * d);
+        st.score_pool = try gpa.alloc(f32, scores);
+        st.probs_pool = try gpa.alloc(f32, scores);
+        st.attent_out_pool = try gpa.alloc(f32, max_T * d);
+        st.atten_proj_pool = try gpa.alloc(f32, max_T * d);
+        st.ln_2_pool = try gpa.alloc(f32, max_T * d);
+        st.fc_pool = try gpa.alloc(f32, max_T * m.hidden);
+        st.gelu_pool = try gpa.alloc(f32, max_T * m.hidden);
+        st.mlp_proj_pool = try gpa.alloc(f32, max_T * d);
+        st.ln_f_pool = try gpa.alloc(f32, max_T * d);
+        // just the last row, so no max_T in it
+        st.logits_pool = try gpa.alloc(f32, m.wte.shape[0]);
+        return st;
     }
 
+    // in init's order, so a field added to one and not the other shows up as a gap
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
         gpa.free(self.x_pool);
         gpa.free(self.ln_pool);
         gpa.free(self.qkv_pool);
+        gpa.free(self.q_pool);
+        gpa.free(self.k_pool);
+        gpa.free(self.v_pool);
         gpa.free(self.score_pool);
         gpa.free(self.probs_pool);
         gpa.free(self.attent_out_pool);
@@ -393,3 +414,57 @@ pub const State = struct {
         gpa.free(self.logits_pool);
     }
 };
+
+// a Model with only the fields State.init reads, so the pools can be tested
+// without a weights file
+fn tinyModel(wte_buf: []f32) Model {
+    return .{
+        .conf = .{
+            .n_head = 2,
+            .n_layer = 3,
+            .n_embd = 4,
+            .n_ctx = 8,
+            .vocab_size = 5,
+            .layer_norm_epsilon = 1e-5,
+            .eos_token_id = 0,
+        },
+        .wte = Tensor.init(wte_buf, &.{ 5, 4 }) catch unreachable,
+        .wpe = Tensor.init(wte_buf, &.{ 5, 4 }) catch unreachable,
+        .ln_f_w = Tensor.init(wte_buf[0..4], &.{4}) catch unreachable,
+        .ln_f_b = Tensor.init(wte_buf[0..4], &.{4}) catch unreachable,
+        .blocks = &.{},
+        .d = 4,
+        .qkv_cols = 12,
+        .hidden = 16,
+    };
+}
+
+test "State: init then deinit frees every pool" {
+    // testing.allocator fails the test on a leak, which is the whole assertion.
+    // before q_pool, k_pool and v_pool were added to deinit this leaked 3 of 16
+    var wte_buf: [20]f32 = @splat(0);
+    const m = tinyModel(&wte_buf);
+    var st = try State.init(std.testing.allocator, &m, 8);
+    st.deinit(std.testing.allocator);
+}
+
+test "State: a failed allocation frees what it already took" {
+    var wte_buf: [20]f32 = @splat(0);
+    const m = tinyModel(&wte_buf);
+    // 16 pools, so every prefix of the sequence gets to be the one that fails
+    for (0..16) |i| {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+        try std.testing.expectError(error.OutOfMemory, State.init(fa.allocator(), &m, 8));
+        try std.testing.expectEqual(fa.allocations, fa.deallocations);
+    }
+}
+
+test "QModel: deinit frees the slab and the blocks" {
+    const gpa = std.testing.allocator;
+    var qm = QModel{
+        .blocks = try gpa.alloc(QBlock, 3),
+        .wte = undefined,
+        .slab = try gpa.alignedAlloc(u8, .@"64", 64),
+    };
+    qm.deinit(gpa);
+}
