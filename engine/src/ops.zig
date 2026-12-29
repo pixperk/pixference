@@ -653,6 +653,143 @@ pub fn attnOut(probs: Tensor, v: Tensor, dst: []f32) TensorError!Tensor {
     return Tensor.init(dst, &.{ n_q, d });
 }
 
+// one (head, asker) pair a row: its scores, its softmax, its weighted sum of v.
+// nothing crosses heads, so rows split across workers need no reduction
+//
+//   rows        n_heads * n_q, indexed h*n_q + t so a worker reuses one k stripe
+//   score_buf   the same (n_heads, n_q, n_kv) table scores writes, normalised in place
+//   dst         (n_q, d). row (h, t) owns dst[t*d + h*hd ..][0..hd] and nothing else
+//
+// no mask: the row is pos+1 long, so there is nothing above the diagonal to write
+fn attentionSlice(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    n_heads: u64,
+    score_buf: []f32,
+    dst: []f32,
+    thread_id: usize,
+    n: usize,
+) void {
+    const n_q = q.shape[0];
+    const n_kv = k.shape[0];
+    const d = q.shape[1];
+    const hd = d / n_heads;
+    const scale: f32 = 1 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const offset = n_kv - n_q;
+
+    // (id+1)*rows/n, never id0 + rows/n: the second form drops the remainder
+    const rows = n_heads * n_q;
+    const r0 = thread_id * rows / n;
+    const r1 = (thread_id + 1) * rows / n;
+
+    for (r0..r1) |r| {
+        const h = r / n_q;
+        const t = r % n_q;
+        const pos = offset + t;
+        const q_base = t * d + h * hd;
+        const row = score_buf[h * n_q * n_kv + t * n_kv ..][0 .. pos + 1];
+
+        // stage 1: q . k over this head's stripe, four chains so none waits
+        for (row, 0..) |*s, t2| {
+            const k_base = t2 * d + h * hd;
+            var acc: [4]V = @splat(@splat(0));
+            var i: usize = 0;
+            while (i + 16 <= hd) : (i += 16) {
+                inline for (0..4) |g| {
+                    const qv = @as(*align(1) const V, @ptrCast(q.data.ptr + q_base + i + g * 4)).*;
+                    const kv = @as(*align(1) const V, @ptrCast(k.data.ptr + k_base + i + g * 4)).*;
+                    acc[g] += qv * kv;
+                }
+            }
+            var vs: V = @splat(0);
+            for (acc) |x| vs += x;
+            var sum = @reduce(.Add, vs);
+            while (i < hd) : (i += 1) sum += q.data[q_base + i] * k.data[k_base + i];
+            s.* = sum * scale;
+        }
+
+        // stage 2: in place, so probs never needs a buffer of its own. the max
+        // contributes exp(0), so den is at least 1 and the divide cannot blow up
+        var mx = row[0];
+        for (row[1..]) |x| mx = @max(mx, x);
+        var den: f32 = 0;
+        for (row) |*x| {
+            x.* = @exp(x.* - mx);
+            den += x.*;
+        }
+        for (row) |*x| x.* /= den;
+
+        // stage 3: this row owns these hd slots, so no memset of the whole dst
+        const out_base = t * d + h * hd;
+        @memset(dst[out_base..][0..hd], 0);
+        for (row, 0..) |w, t2| {
+            const v_base = t2 * d + h * hd;
+            for (0..hd) |i| {
+                dst[out_base + i] += w * v.data[v_base + i];
+            }
+        }
+    }
+}
+
+// the six things a row needs, smuggled through one *anyopaque
+const acontext = struct {
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    n_heads: u64,
+    score_buf: []f32,
+    dst: []f32,
+};
+
+// Job.func's signature exactly: cast back, then run this worker's rows
+fn attentionJob(ctx: *anyopaque, id: usize, n: usize) void {
+    const c: *acontext = @ptrCast(@alignCast(ctx));
+    attentionSlice(c.q, c.k, c.v, c.n_heads, c.score_buf, c.dst, id, n);
+}
+
+// scores, softmax and attnOut in one pass, split by (head, asker). a null pool
+// is the serial path. score_buf comes back normalised, not as raw scores
+pub fn attentionPool(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    n_heads: u64,
+    score_buf: []f32,
+    dst: []f32,
+    pool: ?*Pool,
+) TensorError!Tensor {
+    if (q.rank != 2 or k.rank != 2 or v.rank != 2) return TensorError.NotAMatrix;
+    if (!q.isContiguous() or !k.isContiguous() or !v.isContiguous()) return TensorError.NotContiguous;
+    if (n_heads == 0) return TensorError.ZeroLengthDimension;
+    const n_q = q.shape[0];
+    const n_kv = k.shape[0];
+    if (n_q > n_kv or v.shape[0] != n_kv) return TensorError.ShapeMismatch;
+    if (q.shape[1] != k.shape[1] or k.shape[1] != v.shape[1]) return TensorError.ShapeMismatch;
+    const d = q.shape[1];
+    if (d == 0 or n_q == 0) return TensorError.ZeroLengthDimension;
+    if (d % n_heads != 0) return TensorError.ShapeMismatch;
+    if (score_buf.len != n_heads * n_q * n_kv) return TensorError.ShapeMismatch;
+    if (dst.len != n_q * d) return TensorError.ShapeMismatch;
+
+    if (pool) |pl| {
+        // a stack local, safe only because run blocks until every worker reports
+        var c = acontext{
+            .q = q,
+            .k = k,
+            .v = v,
+            .n_heads = n_heads,
+            .score_buf = score_buf,
+            .dst = dst,
+        };
+        pl.run(.{ .func = attentionJob, .ctx = &c });
+    } else {
+        attentionSlice(q, k, v, n_heads, score_buf, dst, 0, 1);
+    }
+
+    return Tensor.init(dst, &.{ n_q, d });
+}
+
 // -------------------------------------------------------------------------
 // sampling: a row goes in, an index comes out. the index is the token id
 // -------------------------------------------------------------------------
@@ -1054,6 +1191,261 @@ test "attnOut: guards" {
     try std.testing.expectError(TensorError.NotAMatrix, attnOut(probs, vec, &dst));
     const tr = try v.transpose();
     try std.testing.expectError(TensorError.NotContiguous, attnOut(probs, tr, &dst));
+}
+
+// a spread that is varied and asymmetric, so a swapped head stripe or a
+// transposed walk moves every number rather than cancelling
+fn fillSpread(buf: []f32, phase: usize) void {
+    for (buf, 0..) |*p, i| {
+        const n: usize = ((i + phase) * 37) % 23;
+        p.* = @as(f32, @floatFromInt(n)) * 0.05 - 0.5;
+    }
+}
+
+test "attention: agrees with the three kernels it replaces, n_q = 1" {
+    // the three are checked against torch, so they are the oracle here
+    const n_heads = 2;
+    const hd = 4;
+    const d = n_heads * hd;
+    const n_q = 1;
+    const n_kv = 5;
+
+    var qb: [n_q * d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    var vb: [n_kv * d]f32 = undefined;
+    fillSpread(&qb, 0);
+    fillSpread(&kb, 7);
+    fillSpread(&vb, 13);
+
+    const q = try Tensor.init(&qb, &.{ n_q, d });
+    const k = try Tensor.init(&kb, &.{ n_kv, d });
+    const v = try Tensor.init(&vb, &.{ n_kv, d });
+
+    var sa: [n_heads * n_q * n_kv]f32 = undefined;
+    var pa: [n_heads * n_q * n_kv]f32 = undefined;
+    var want: [n_q * d]f32 = undefined;
+    const sc = try scores(q, k, n_heads, &sa);
+    const pr = try softmax(sc, &pa);
+    _ = try attnOut(pr, v, &want);
+
+    var sb: [n_heads * n_q * n_kv]f32 = undefined;
+    var got: [n_q * d]f32 = undefined;
+    const out = try attentionPool(q, k, v, n_heads, &sb, &got, null);
+    try std.testing.expectEqual(@as(u8, 2), out.rank);
+    try std.testing.expectEqual([4]u64{ n_q, d, 1, 1 }, out.shape);
+
+    for (want, got) |w, g| try std.testing.expectApproxEqRel(w, g, 1e-5);
+}
+
+test "attention: agrees with the three kernels at n_q = n_kv, so the mask is right" {
+    // row t sees t+1 keys. a fused kernel that normalises over all n_kv instead
+    // of pos+1 passes the decode test above and fails this one
+    const n_heads = 2;
+    const hd = 4;
+    const d = n_heads * hd;
+    const n_q = 3;
+    const n_kv = 3;
+
+    var qb: [n_q * d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    var vb: [n_kv * d]f32 = undefined;
+    fillSpread(&qb, 3);
+    fillSpread(&kb, 11);
+    fillSpread(&vb, 19);
+
+    const q = try Tensor.init(&qb, &.{ n_q, d });
+    const k = try Tensor.init(&kb, &.{ n_kv, d });
+    const v = try Tensor.init(&vb, &.{ n_kv, d });
+
+    var sa: [n_heads * n_q * n_kv]f32 = undefined;
+    var pa: [n_heads * n_q * n_kv]f32 = undefined;
+    var want: [n_q * d]f32 = undefined;
+    const sc = try scores(q, k, n_heads, &sa);
+    const pr = try softmax(sc, &pa);
+    _ = try attnOut(pr, v, &want);
+
+    var sb: [n_heads * n_q * n_kv]f32 = undefined;
+    var got: [n_q * d]f32 = undefined;
+    _ = try attentionPool(q, k, v, n_heads, &sb, &got, null);
+
+    for (want, got) |w, g| try std.testing.expectApproxEqRel(w, g, 1e-5);
+}
+
+test "attention: the row split tiles for every worker count" {
+    // 12 rows against 1..13 workers, so remainders and n > rows both run. a
+    // split that drops the remainder leaves a row at its memset zero
+    const n_heads = 6;
+    const hd = 4;
+    const d = n_heads * hd;
+    const n_q = 2;
+    const n_kv = 4;
+    const rows = n_heads * n_q;
+
+    var qb: [n_q * d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    var vb: [n_kv * d]f32 = undefined;
+    fillSpread(&qb, 1);
+    fillSpread(&kb, 5);
+    fillSpread(&vb, 17);
+
+    const q = try Tensor.init(&qb, &.{ n_q, d });
+    const k = try Tensor.init(&kb, &.{ n_kv, d });
+    const v = try Tensor.init(&vb, &.{ n_kv, d });
+
+    var s1: [n_heads * n_q * n_kv]f32 = undefined;
+    var want: [n_q * d]f32 = undefined;
+    attentionSlice(q, k, v, n_heads, &s1, &want, 0, 1);
+
+    for (1..rows + 2) |n| {
+        var sn: [n_heads * n_q * n_kv]f32 = undefined;
+        var got: [n_q * d]f32 = @splat(std.math.nan(f32));
+        for (0..n) |id| attentionSlice(q, k, v, n_heads, &sn, &got, id, n);
+        // bit equal, not approximate: the same row is the same arithmetic
+        // whichever worker runs it
+        for (want, got) |w, g| try std.testing.expectEqual(w, g);
+    }
+}
+
+test "attention: hd = 20 runs one 16-wide step and a tail of four" {
+    // the only shape where both halves of the dot product run
+    const n_heads = 4;
+    const hd = 20;
+    const d = n_heads * hd;
+    const n_q = 1;
+    const n_kv = 3;
+
+    var qb: [n_q * d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    var vb: [n_kv * d]f32 = undefined;
+    fillSpread(&qb, 2);
+    fillSpread(&kb, 9);
+    fillSpread(&vb, 23);
+
+    const q = try Tensor.init(&qb, &.{ n_q, d });
+    const k = try Tensor.init(&kb, &.{ n_kv, d });
+    const v = try Tensor.init(&vb, &.{ n_kv, d });
+
+    var sa: [n_heads * n_q * n_kv]f32 = undefined;
+    var pa: [n_heads * n_q * n_kv]f32 = undefined;
+    var want: [n_q * d]f32 = undefined;
+    const sc = try scores(q, k, n_heads, &sa);
+    const pr = try softmax(sc, &pa);
+    _ = try attnOut(pr, v, &want);
+
+    var sb: [n_heads * n_q * n_kv]f32 = undefined;
+    var got: [n_q * d]f32 = undefined;
+    _ = try attentionPool(q, k, v, n_heads, &sb, &got, null);
+
+    for (want, got) |w, g| try std.testing.expectApproxEqRel(w, g, 1e-5);
+}
+
+test "attention: a head writes its own stripe and nothing else" {
+    // change head 1's keys and values only. head 0's columns must not move
+    const n_heads = 2;
+    const hd = 4;
+    const d = n_heads * hd;
+    const n_kv = 4;
+
+    var qb: [d]f32 = undefined;
+    var kb: [n_kv * d]f32 = undefined;
+    var vb: [n_kv * d]f32 = undefined;
+    fillSpread(&qb, 0);
+    fillSpread(&kb, 7);
+    fillSpread(&vb, 13);
+
+    var sa: [n_heads * n_kv]f32 = undefined;
+    var first: [d]f32 = undefined;
+    _ = try attentionPool(
+        try Tensor.init(&qb, &.{ 1, d }),
+        try Tensor.init(&kb, &.{ n_kv, d }),
+        try Tensor.init(&vb, &.{ n_kv, d }),
+        n_heads,
+        &sa,
+        &first,
+        null,
+    );
+
+    for (0..n_kv) |t2| {
+        for (hd..d) |c| {
+            kb[t2 * d + c] = -kb[t2 * d + c];
+            vb[t2 * d + c] += 1.5;
+        }
+    }
+
+    var sb: [n_heads * n_kv]f32 = undefined;
+    var second: [d]f32 = undefined;
+    _ = try attentionPool(
+        try Tensor.init(&qb, &.{ 1, d }),
+        try Tensor.init(&kb, &.{ n_kv, d }),
+        try Tensor.init(&vb, &.{ n_kv, d }),
+        n_heads,
+        &sb,
+        &second,
+        null,
+    );
+
+    for (0..hd) |c| try std.testing.expectEqual(first[c], second[c]);
+    var moved = false;
+    for (hd..d) |c| {
+        if (first[c] != second[c]) moved = true;
+    }
+    try std.testing.expect(moved);
+}
+
+test "attention: guards" {
+    var qb: [8]f32 = undefined;
+    var kb: [40]f32 = undefined;
+    var vb: [40]f32 = undefined;
+    fillSpread(&qb, 0);
+    fillSpread(&kb, 1);
+    fillSpread(&vb, 2);
+
+    const q = try Tensor.init(&qb, &.{ 1, 8 });
+    const k = try Tensor.init(&kb, &.{ 5, 8 });
+    const v = try Tensor.init(&vb, &.{ 5, 8 });
+    var sbuf: [10]f32 = undefined;
+    var dst: [8]f32 = undefined;
+
+    try std.testing.expectError(
+        TensorError.ZeroLengthDimension,
+        attentionPool(q, k, v, 0, &sbuf, &dst, null),
+    );
+    // 8 columns do not split into 3 heads
+    try std.testing.expectError(
+        TensorError.ShapeMismatch,
+        attentionPool(q, k, v, 3, &sbuf, &dst, null),
+    );
+    // more askers than askees is nonsense in both modes
+    var tall: [48]f32 = undefined;
+    fillSpread(&tall, 3);
+    const wide = try Tensor.init(&tall, &.{ 6, 8 });
+    var big: [60]f32 = undefined;
+    try std.testing.expectError(
+        TensorError.ShapeMismatch,
+        attentionPool(wide, k, v, 2, &big, &dst, null),
+    );
+    // score_buf must hold n_heads * n_q * n_kv
+    var small: [4]f32 = undefined;
+    try std.testing.expectError(
+        TensorError.ShapeMismatch,
+        attentionPool(q, k, v, 2, &small, &dst, null),
+    );
+    // dst must hold n_q * d
+    var narrow: [4]f32 = undefined;
+    try std.testing.expectError(
+        TensorError.ShapeMismatch,
+        attentionPool(q, k, v, 2, &sbuf, &narrow, null),
+    );
+    const vec = try Tensor.init(&qb, &.{8});
+    try std.testing.expectError(
+        TensorError.NotAMatrix,
+        attentionPool(vec, k, v, 2, &sbuf, &dst, null),
+    );
+    const tr = try k.transpose();
+    try std.testing.expectError(
+        TensorError.NotContiguous,
+        attentionPool(q, tr, v, 2, &sbuf, &dst, null),
+    );
 }
 
 test "embed: one row per token, hand checkable" {

@@ -12,6 +12,7 @@ pub const Stage = enum {
     qkv,
     qkv_bias,
     split,
+    attention,
     scores,
     softmax,
     attn_out,

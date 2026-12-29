@@ -239,15 +239,24 @@ pub const Model = struct {
             const v = try Tensor.init(st.v_pool[layer_base..][0 .. n_kv * self.d], &.{ n_kv, self.d });
 
             // the only buffers that grow as T^2: 50 MB a block at T=1024
-            // stages 5 and 6: q.k/sqrt(hd) per (head, asker, askee), masked
-            const scores = try ops.scores(q, k, self.conf.n_head, score_buf);
-            lap.mark(.scores);
-            // stage 7: each asker's row becomes a distribution
-            const probs = try ops.softmax(scores, probs_buf);
-            lap.mark(.softmax);
-            // stage 8: the weighted sum over v. heads merge by where they write
-            const attent_out = try ops.attnOut(probs, v, attent_out_buf);
-            lap.mark(.attn_out);
+            // stages 5 to 8. decode is one asker, so the three fuse into one
+            // dispatch split by head; prefill keeps the three separate kernels
+            const attent_out = if (n_q == 1) blk: {
+                const out = try ops.attentionPool(q, k, v, self.conf.n_head, score_buf, attent_out_buf, pool);
+                lap.mark(.attention);
+                break :blk out;
+            } else blk: {
+                // stages 5 and 6: q.k/sqrt(hd) per (head, asker, askee), masked
+                const scores = try ops.scores(q, k, self.conf.n_head, score_buf);
+                lap.mark(.scores);
+                // stage 7: each asker's row becomes a distribution
+                const probs = try ops.softmax(scores, probs_buf);
+                lap.mark(.softmax);
+                // stage 8: the weighted sum over v. heads merge by where they write
+                const out = try ops.attnOut(probs, v, attent_out_buf);
+                lap.mark(.attn_out);
+                break :blk out;
+            };
 
             // stage 9: attn.c_proj. where one head reaches another head's columns
             const c_proj_w = self.blocks[l].attn_proj_w;
