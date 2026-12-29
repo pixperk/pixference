@@ -68,6 +68,42 @@ count them separately, and the mask becomes `t2 > n_kv - n_q + t`, where
 decoding, which verifies 8 drafts against a long cache, is `n_q = 8` and needs
 nothing new.
 
+**Attention is one kernel and three.** `scores`, `softmax` and `attnOut` are a
+clean decomposition and a slow one. Written as three generic kernels, `softmax`
+cannot know that head 5's row depends only on head 5's scores, so it may not
+begin until every score exists: the barrier between them is a consequence of the
+abstraction, not of the data. `attentionPool` fuses all three into one loop over
+`(head, asker)` rows, which turns three pool dispatches a block into one, `34` us
+a token into `11`. Measured, it took attention from `5.623` to `1.106` us a cached
+position, **5.08x**, and moved the point where attention overtakes the
+weight-bound term from position 158 to 499.
+
+Fusing also deletes work rather than only reordering it. The row is `pos + 1`
+long, so there is nothing above the diagonal to write `-inf` into and nothing for
+softmax to turn back into zero: the mask becomes a slice length. Stage 2
+normalises in place, so `probs_pool` is dead on this path. And each row owns a
+disjoint `hd` slots of the output, so there is no `@memset` of the whole buffer
+and no two workers ever write the same float. The L1 reuse that fusing also buys
+is worth about 0.3% and no more, because the score table is 9.4 KB a block
+against a 64 KB L1 and was already staying resident across the three kernels.
+
+**The three kernels stay, for prefill and as the oracle.** The fused path is
+guarded to `n_q == 1`, the same guard the q8 kernel uses, so prefill still runs
+the three. That is duplicated logic in two places which must agree, and the price
+is paid back twice: `gate.sh` teacher-forces every position through `n_q == 1`,
+so the fused path cannot ship untested, and the three kernels are already checked
+against torch, which makes them the oracle the fused tests compare against. The
+kernel itself is written general in `n_q`, so speculative decoding's `n_q = 8`
+needs nothing new.
+
+**A divide, not a reciprocal multiply.** Computing `inv = 1/den` once and
+multiplying every weight by it looks free and costs 2x the error: a reciprocal
+rounds once and the product rounds again, where a divide rounds once in total.
+Measured on the gate, `max abs` went `0.000519` to `0.001026` and the budget from
+25% to 80% of `atol + rtol * |want|`. The divide costs about 1.6% of attention.
+Dropping the f64 accumulator in the same kernel, which is what we expected to be
+the risk, changed `max abs` by nothing at all.
+
 **The sampler is a struct, not an op.** Every function in `ops.zig` is pure and
 stateless. A sampler carries RNG state between calls, which is the only reason
 two identical prefixes can produce two different tokens, so it gets its own

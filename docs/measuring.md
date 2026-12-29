@@ -64,7 +64,7 @@ converts. `1169 3797 3332` is `"the cat sat"`.
 Every run that decodes at least one token ends with:
 
 ```
-speed: 1.334 ms a token ; 749.8 tok/s ; 127 steps, positions 3..129
+speed: 1.096 ms a token ; 912.0 tok/s ; 127 steps, positions 3..129
 ```
 
 The clock starts after prefill and stops after the last step, and the steps are
@@ -141,11 +141,18 @@ verdict is red either way.
 existing table. The harness uses the engine's `speed:` line where the commit has
 one and falls back to the slope where it does not.
 
-**Read the spread column in `speed.sh`.** It is the trust indicator: under about
-5% the machine was quiet enough to believe the median, and well above that means
-something else was using the cores and the number should be taken again. A run
-taken while an editor and a browser were busy read 11% on f32 and 24% on `q8_0`,
-against 1.9% and 5.4% on an idle machine.
+**Read the `iqr` column in `speed.sh`, not `min-max`.** The interquartile range is
+the trust indicator: under about 4% the machine was quiet enough to believe the
+median. `min-max` is printed beside it and is usually larger for a dull reason:
+about one run in twenty is descheduled and reads 20% low. A 21-run sample came
+back `686 747 853 861 877 ... 897 901`, which is an IQR of 1.7% and a span of 24%.
+Nineteen of the 21 were inside 5% of the median.
+
+**Medians still move between sessions**, by more than the IQR inside one. Over an
+afternoon of continuous twelve-thread measurement the `q8_0` median slid `936,
+876, 889, 886, 884, 865, 851` while f32 went `322` to `285`, which is heat soak,
+not code. Ten minutes of idle brought the same binary back to `912` and `325`.
+Let the machine cool before taking a number you intend to publish.
 
 ## how decode speed is measured, and why it is a slope
 
@@ -183,44 +190,48 @@ cache gains a row every step. Measured on one quiet machine, same binary:
 
 | positions | ms a token | tok/s |
 | --- | --- | --- |
-| 3 to 9 | 1.043 | 959 |
-| 10 to 33 | 1.062 | 941 |
-| 34 to 65 | 1.158 | 863 |
-| 66 to 129 | 1.460 | 685 |
-| 130 to 193 | 1.847 | 541 |
-| 194 to 257 | 2.271 | 440 |
-| 258 to 385 | 2.838 | 352 |
+| 3 to 9 | 1.001 | 999 |
+| 10 to 33 | 1.044 | 958 |
+| 34 to 65 | 1.156 | 865 |
+| 66 to 129 | 1.257 | 796 |
+| 130 to 193 | 1.350 | 741 |
+| 194 to 257 | 1.578 | 634 |
+| 258 to 385 | 1.623 | 616 |
 
 Each row is a difference of the engine's own decode clock at two `--max-new`
-values, five runs each, median, so no startup cost is inside them. A least squares
+values, nine runs each, median, so no startup cost is inside them. A least squares
 fit over the midpoints gives
 
-$$t(\text{pos}) = 0.927 + 0.00588 \cdot \text{pos}\ \text{ms}$$
+$$t(\text{pos}) = 1.027 + 0.00206 \cdot \text{pos}\ \text{ms}$$
 
-so **0.927 ms** is weight-bound and position-independent, 1079 tok/s, and attention
-adds **5.88 us per cached position**. Quote the pair, or quote a rate with its span.
-The intercept read 0.974 in the previous session and should not have moved, since
-only the position-dependent half changed: read the 5% as drift between sessions.
+so **1.027 ms** is weight-bound and position-independent, 974 tok/s, and attention
+adds **2.06 us per cached position**, crossing the weight-bound term at position
+499.
 
-`--prof` splits that slope three ways. Comparing mean position 14 with mean
-position 194, per position per token: `scores` **3.495 us**, `attn_out`
-**2.588 us**, `softmax` **0.595 us**, which is 6.68 of the 6.87. Each of the
-first two reads $12 \times 768 \times 4 = 36.9$ KB a position, so `scores` was
-running at **10.5 GB/s**, the exact figure the `matmulT` table reports for one
-accumulator. Vector accumulators took it to **14.7 GB/s** and the slope to
-**5.623 us**. Divide a serial kernel by the one core roof, `86.9` GB/s, not by
-the twelve thread `234`: `scores` and `attn_out` are now both about **6x off**
-it, and all three are still single threaded.
+The intercept has read 0.974, 0.927 and 1.027 across three sessions while only the
+position-dependent half ever changed, so treat moves of that size as session drift
+rather than results. On the session that produced the row above, `logits` measured
+6 to 8% slower a call than on the one before it.
 
-Those three stage figures are from 2026-12-17, before the vector accumulators
-landed, which is why they sum to the old `6.87` slope rather than the `5.88`
-above.
+`--prof` is what localises that slope, by comparing mean position 14 with mean
+position 194:
+
+| what ran | us a position, a token | when |
+| --- | --- | --- |
+| `scores` + `softmax` + `attn_out`, three serial kernels | 6.678 | 2026-12-17 |
+| the same three, after vector accumulators in `scores` | 5.623 | 2026-12-17 |
+| `attention`, fused and split by head across 12 workers | **1.106** | 2026-12-29 |
+
+Divide a serial kernel by the **one core** roof, `86.9` GB/s, not by the twelve
+thread `234`. That is how `scores` was caught: `36.9` KB a position over `3.495`
+us is `10.5` GB/s, the exact figure the `matmulT` table reports for one
+accumulator.
 
 ## quoting a number
 
 State what it measures. A bare tokens-a-second figure cannot be compared with
 anything. The full form:
 
-> 749.8 tok/s decode, batch 1, greedy, `q8_0` weights with f32 activations, 12
+> 912 tok/s decode, batch 1, greedy, `q8_0` weights with f32 activations, 12
 > threads on an Apple M5 Pro, averaged over positions 3 to 129 of a 3-token prompt,
-> median of nine runs off the engine's own decode clock.
+> median of 21 runs off the engine's own decode clock, interquartile range 2.5%.
