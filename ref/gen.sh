@@ -47,10 +47,20 @@ if ((greedy)); then
   want=$(cd $root/ref && ./.venv/bin/python -I greedy.py "$prompt" $n 2>/dev/null \
           | grep "^generated" | sed 's/^generated *//' | tr -s ' ' | sed 's/ *$//')
   label "pytorch      " "$want"
+  # q8 moves near ties on purpose, so an exact match is not the bar there and
+  # red would be wrong. gate.sh --quant is what judges that, on perplexity
+  agree=$(python3 -c "
+g = '$got'.split(); w = '$want'.split()
+n = min(len(g), len(w))
+k = next((i for i in range(n) if g[i] != w[i]), n)
+print(k)")
   if [[ "$got" == "$want" ]]; then
     print -P "  %F{green}$n/$n identical%f\n"
+  elif [[ " ${flags[*]} " == *" --quant "* ]]; then
+    print -P "  %F{yellow}$agree/$n identical, then q8 takes a different near tie%f"
+    print -P "  %F{yellow}the q8 check is ./ref/gate.sh --quant, on perplexity%f\n"
   else
-    print -P "  %F{red}MISMATCH%f\n"
+    print -P "  %F{red}MISMATCH at token $agree%f\n"
   fi
 else
   # sampling draws from the distribution, so there is nothing to match
