@@ -71,9 +71,13 @@ for r in rows:
     ]
     y += ROW
 
+# computed, not written: a hardcoded multiplier went stale the first time the
+# sweep grew a row
+total = rows[-1]["best"] / rows[0]["best"]
 out += [
     f'<text x="{PAD}" y="{H - PAD + 2}" font-size="11" fill="{MUTE}">'
-    f'tok/s, and the gain over the step above it. 5.35x over the day 5 baseline.</text>',
+    f'tok/s, and the gain over the step above it. '
+    f'{total:.2f}x from the first row to the last.</text>',
     '</svg>',
 ]
 
